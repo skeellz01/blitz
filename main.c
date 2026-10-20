@@ -1,0 +1,270 @@
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "downloader.h"
+#include "console.h"
+#ifdef BLITZ_CONSOLE_TESTING
+#include "tests/console_services.h"
+#endif
+
+typedef struct {
+    downloader_t *context;
+    int countdown;
+    int64_t displayed_seconds;
+    uint64_t next_clock;
+} console_events_t;
+static console_events_t console_events;
+
+static int menu_events(void *argument) {
+    console_events_t *events = argument;
+    downloader_notice_t notice;
+    int printed = 0;
+    while (downloader_next_notice(events->context, &notice, NULL) == 1) {
+        if (notice.kind == DOWNLOAD_NOTICE_COMPLETED)
+            printf("\n[Blitz] Download #%" PRIu64 " completed: %s\n", notice.id, notice.message);
+        else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED && notice.id != 0)
+            printf("\n[Blitz] Download #%" PRIu64 " action failed: %s\n", notice.id, notice.message);
+        else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED)
+            printf("\n[Blitz] Power action failed: %s\n", notice.message);
+        else printf("\n[Blitz] %s\n", notice.message);
+        if (notice.kind == DOWNLOAD_NOTICE_COUNTDOWN) events->displayed_seconds = 60;
+        printed = 1;
+    }
+    uint64_t now = actions_monotonic_ms();
+    // A late opener result may arrive during another run's power countdown.
+    // Read current scheduler state rather than clearing a timer from old notices.
+    if (printed || (events->countdown && now >= events->next_clock)) {
+        events->next_clock = now + 1000;
+        downloader_snapshot_t state = {0};
+        if (downloader_history(events->context, &state, NULL) == 0) {
+            int64_t seconds = state.countdown_ms < 0 ? -1 : (state.countdown_ms + 999) / 1000;
+            events->countdown = seconds >= 0;
+            if (seconds >= 0 && seconds != events->displayed_seconds) {
+                printf("\n[Blitz] %s in %" PRId64 " seconds. Type :cancel to cancel.\n",
+                       settings_action_name(state.armed_action), seconds);
+                events->displayed_seconds = seconds;
+                printed = 1;
+            }
+        }
+        downloader_snapshot_clear(&state);
+    }
+    return printed;
+}
+
+static int read_line(const char *prompt, char **line) {
+    for (;;) {
+        int result = console_read_line(prompt, line, menu_events, &console_events);
+        if (result <= 0 || strcmp(*line, ":cancel") != 0) return result;
+        downloader_error_t error = {0};
+        if (downloader_cancel_power(console_events.context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        else puts("Power action disarmed.");
+        free(*line);
+        *line = NULL;
+    }
+}
+
+// Edit a copy. Only a validated, durable save replaces the scheduler's settings.
+static int settings_menu(downloader_t *context) {
+    downloader_error_t error = {0};
+    settings_t settings = {0};
+    char *override = NULL;
+    if (downloader_get_settings(context, &settings, &override, &error) != 0) {
+        fprintf(stderr, "%s\n", error.message);
+        return 1;
+    }
+    printf("\nSaved download directory: %s\nCompletion action: %s\n", settings.download_directory,
+           settings_action_name(settings.completion_action));
+    if (*override != 0) printf("Active session --downloads-dir override: %s\n", override);
+    puts("Power preferences require explicit arming for each queue run.");
+    puts("1. Change directory\n2. Reset directory to platform default\n3. Change completion action\n4. Back");
+    char *choice = NULL;
+    int read = read_line("Settings choice: ", &choice);
+    int changed = 0;
+    if (read > 0 && strcmp(choice, "1") == 0) {
+        char *directory = NULL;
+        read = read_line("Absolute download directory: ", &directory);
+        if (read > 0) { free(settings.download_directory); settings.download_directory = directory; changed = 1; }
+    } else if (read > 0 && strcmp(choice, "2") == 0) {
+        settings_t defaults = {0};
+        settings_error_t detail = {0};
+        if (settings_defaults(&defaults, &detail) != 0) fprintf(stderr, "%s\n", detail.message);
+        else { free(settings.download_directory); settings.download_directory = defaults.download_directory; changed = 1; }
+    } else if (read > 0 && strcmp(choice, "3") == 0) {
+        puts("0. Do nothing\n1. Open file\n2. Shut down\n3. Restart");
+        char *action = NULL;
+        read = read_line("Completion action: ", &action);
+        if (read > 0 && strlen(action) == 1 && action[0] >= '0' && action[0] <= '3') {
+            settings.completion_action = (completion_action_t) (action[0] - '0');
+            changed = 1;
+        } else if (read > 0) puts("Choose an action from 0 to 3.");
+        free(action);
+    }
+    if (changed) {
+        if (downloader_update_settings(context, &settings, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        else puts("Settings saved. Directory changes apply to new jobs; power actions remain disarmed.");
+    }
+    settings_clear(&settings);
+    free(override);
+    free(choice);
+    return read;
+}
+
+static void print_history(const downloader_snapshot_t *history) {
+    if (history->count == 0) puts("No downloads yet.");
+    for (size_t i = 0; i < history->count; i++) {
+        const db_record_t *record = &history->records[i];
+        printf("#%" PRIu64 "  %-9s  %" PRId64 "/", record->id,
+               db_status_name(record->status), record->completed_bytes);
+        if (record->total_size < 0) printf("unknown");
+        else printf("%" PRId64, record->total_size);
+        printf(" bytes");
+        if (record->status == DB_QUEUED || record->status == DB_PAUSED) {
+            size_t position = 1;
+            for (size_t j = 0; j < history->count; j++) {
+                const db_record_t *other = &history->records[j];
+                if ((other->status == DB_QUEUED || other->status == DB_PAUSED) &&
+                    other->queue_order < record->queue_order) position++;
+            }
+            printf("  queue position %zu", position);
+        }
+        printf("\n    %s\n", record->destination);
+        if (*record->error != '\0') printf("    %s\n", record->error);
+    }
+}
+
+static int parse_id(const char *text, uint64_t *id) {
+    if (*text == '\0') return -1;
+    uint64_t number = 0;
+    while (*text != '\0') {
+        if (*text < '0' || *text > '9' || number > (UINT64_MAX - (unsigned) (*text - '0')) / 10) return -1;
+        number = number * 10 + (unsigned) (*text++ - '0');
+    }
+    *id = number;
+    return number != 0 ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    downloader_config_t config = {0};
+    // Explicit paths are also useful when running isolated integration tests.
+    for (int i = 1; i < argc; i++) {
+        if (i + 1 < argc && strcmp(argv[i], "--data-dir") == 0) config.data_directory = argv[++i];
+        else if (i + 1 < argc && strcmp(argv[i], "--downloads-dir") == 0) config.downloads_directory = argv[++i];
+        else {
+            fprintf(stderr, "Usage: blitz [--data-dir PATH] [--downloads-dir PATH]\n");
+            return EXIT_FAILURE;
+        }
+    }
+    downloader_error_t error = {0};
+    downloader_t *context = NULL;
+#ifdef BLITZ_CONSOLE_TESTING
+    // This separate test executable always uses fakes, including for power actions.
+    if (config.data_directory == NULL) return EXIT_FAILURE;
+    downloader_services_t services = console_test_services(config.data_directory);
+    int opened = downloader_open_with_services(&config, &services, &context, &error);
+#else
+    int opened = downloader_open(&config, &context, &error);
+#endif
+    if (opened != 0) {
+        fprintf(stderr, "%s\n", error.message);
+        return EXIT_FAILURE;
+    }
+    console_events.context = context;
+    puts("Blitz: 3 active downloads, up to 10 workers per file.");
+    puts("Saved work waits until you choose Start queue.");
+    int exit_status = EXIT_SUCCESS;
+    for (;;) {
+        downloader_snapshot_t history = {0};
+        if (downloader_history(context, &history, &error) != 0) {
+            fprintf(stderr, "%s\n", error.message);
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+        if (*history.error != '\0') {
+            fprintf(stderr, "Storage error; stopping downloads: %s\n", history.error);
+            downloader_snapshot_clear(&history);
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+        printf("\nActive: %zu/3 | Queue: %s\n", history.active, history.queue_running ? "running" : "stopped");
+        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Arm power action for this queue run\n8. Cancel/disarm power action");
+        char *choice = NULL;
+        int read = read_line("Choice: ", &choice);
+        if (read <= 0) {
+            if (read < 0) exit_status = EXIT_FAILURE;
+            downloader_snapshot_clear(&history);
+            puts("\nFinishing current requests and saving checkpoints...");
+            break;
+        }
+        if (strcmp(choice, "1") == 0) {
+            char *url = NULL;
+            read = read_line("File URL: ", &url);
+            if (read > 0) {
+                uint64_t id;
+                if (start_download(context, url, &id, &error) == 0)
+                    printf("Saved download #%" PRIu64 ".%s\n", id,
+                           history.queue_running ? "" : " Select Start queue to begin.");
+                else fprintf(stderr, "%s\n", error.message);
+            }
+            free(url);
+        } else if (strcmp(choice, "2") == 0) {
+            downloader_snapshot_clear(&history);
+            if (downloader_history(context, &history, &error) == 0) print_history(&history);
+            else fprintf(stderr, "%s\n", error.message);
+        } else if (strcmp(choice, "3") == 0) {
+            char *text = NULL;
+            read = read_line("Download ID: ", &text);
+            if (read > 0) {
+                uint64_t id;
+                if (parse_id(text, &id) != 0) fprintf(stderr, "Enter a positive numeric ID.\n");
+                else if (resume_download(context, id, &error) != 0) fprintf(stderr, "%s\n", error.message);
+                else puts("Download requeued. Select Start queue if the queue is stopped.");
+            }
+            free(text);
+        } else if (strcmp(choice, "4") == 0) {
+            if (downloader_start_queue(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else puts("Queue started.");
+        } else if (strcmp(choice, "5") == 0) {
+            downloader_snapshot_clear(&history);
+            if (downloader_history(context, &history, &error) != 0) {
+                fprintf(stderr, "%s\n", error.message);
+                read = -1;
+            } else if (history.active != 0) {
+                char prompt[128];
+                snprintf(prompt, sizeof(prompt), "%zu download(s) active. Pause at checkpoints and exit? [y/N]: ", history.active);
+                char *answer = NULL;
+                read = read_line(prompt, &answer);
+                int confirmed = read <= 0 || strcmp(answer, "y") == 0 || strcmp(answer, "Y") == 0;
+                free(answer);
+                if (!confirmed) {
+                    free(choice);
+                    downloader_snapshot_clear(&history);
+                    continue;
+                }
+            }
+            free(choice);
+            downloader_snapshot_clear(&history);
+            if (read < 0) exit_status = EXIT_FAILURE;
+            puts("Finishing current requests and saving checkpoints...");
+            break;
+        } else if (strcmp(choice, "6") == 0) read = settings_menu(context);
+        else if (strcmp(choice, "7") == 0) {
+            if (downloader_arm_power(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else puts("Power action armed. A successful run starts a cancellable 60-second countdown.");
+        } else if (strcmp(choice, "8") == 0) {
+            if (downloader_cancel_power(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else puts("Power action disarmed.");
+        } else puts("Choose a menu number from 1 to 8.");
+        free(choice);
+        downloader_snapshot_clear(&history);
+        if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }
+    }
+    fflush(stdout);
+    if (downloader_close(context, &error) != 0) {
+        fprintf(stderr, "%s\n", error.message);
+        exit_status = EXIT_FAILURE;
+    }
+    return exit_status;
+}

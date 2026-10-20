@@ -1,0 +1,92 @@
+//
+// Created by Usman Yusuf on 20/10/2026.
+//
+
+#ifndef BLITZ_DOWNLOADER_H
+#define BLITZ_DOWNLOADER_H
+
+#include "db.h"
+#include "settings.h"
+#include "actions.h"
+
+#define DOWNLOAD_ACTIVE_LIMIT 3
+#define DOWNLOAD_WORKER_LIMIT 10
+#define DOWNLOAD_CHECKPOINT_SIZE (4 * 1024 * 1024)
+
+typedef struct downloader downloader_t;
+typedef struct { char message[256]; } downloader_error_t;
+
+typedef struct {
+    // NULL selects the platform defaults. A context owns the networking lifetime;
+    // keep only one live context in a process and close it on its opening thread.
+    const char *data_directory;
+    const char *downloads_directory;
+    // 0 selects 4 MiB. Smaller values are useful for tests or frequent checkpoints.
+    int64_t checkpoint_size;
+} downloader_config_t;
+
+typedef struct {
+    db_record_t *records;
+    size_t count;
+    size_t active;
+    int queue_running;
+    char error[256];
+    size_t pending_actions;
+    completion_action_t armed_action;
+    int64_t countdown_ms; // -1 when no countdown is pending.
+} downloader_snapshot_t;
+
+// Injection is optional. Function arguments must outlive the context; executors
+// run on a separate worker and clocks must be monotonic and thread safe.
+typedef struct {
+    actions_executor_t executor;
+    uint64_t (*monotonic_ms)(void *argument);
+    void *clock_argument;
+} downloader_services_t;
+
+typedef enum {
+    DOWNLOAD_NOTICE_COMPLETED, DOWNLOAD_NOTICE_ARMED, DOWNLOAD_NOTICE_DISARMED,
+    DOWNLOAD_NOTICE_COUNTDOWN, DOWNLOAD_NOTICE_ACTION_ISSUED,
+    DOWNLOAD_NOTICE_ACTION_ACCEPTED, DOWNLOAD_NOTICE_ACTION_FAILED
+} downloader_notice_kind_t;
+typedef struct {
+    downloader_notice_kind_t kind;
+    uint64_t id;
+    completion_action_t action;
+    char message[512];
+} downloader_notice_t;
+
+int downloader_open(const downloader_config_t *config, downloader_t **context,
+                    downloader_error_t *error);
+int downloader_open_with_services(const downloader_config_t *config,
+                                  const downloader_services_t *services,
+                                  downloader_t **context, downloader_error_t *error);
+// Settings outputs own their strings. override receives an owned empty string
+// when no CLI/session override is present. Clear/free both before reusing them.
+int downloader_get_settings(downloader_t *context, settings_t *settings,
+                            char **override, downloader_error_t *error);
+int downloader_update_settings(downloader_t *context, const settings_t *settings,
+                               downloader_error_t *error);
+int downloader_arm_power(downloader_t *context, downloader_error_t *error);
+int downloader_cancel_power(downloader_t *context, downloader_error_t *error);
+// Nonblocking notification retrieval: 1 notice, 0 none, -1 invalid arguments.
+int downloader_next_notice(downloader_t *context, downloader_notice_t *notice,
+                           downloader_error_t *error);
+// Success means accepted and saved, not finished. The queue starts disabled.
+int start_download(downloader_t *context, const char *url, uint64_t *out_id,
+                   downloader_error_t *error);
+int resume_download(downloader_t *context, uint64_t id, downloader_error_t *error);
+int downloader_start_queue(downloader_t *context, downloader_error_t *error);
+// A snapshot owns its records and strings. Clear it before reusing the output.
+int downloader_history(downloader_t *context, downloader_snapshot_t *snapshot,
+                       downloader_error_t *error);
+void downloader_snapshot_clear(downloader_snapshot_t *snapshot);
+// Stop dispatch, finish current requests/publication, checkpoint, and join threads.
+// Do not call other context operations concurrently with close.
+int downloader_close(downloader_t *context, downloader_error_t *error);
+
+// Divide a positive size into contiguous, nearly equal inclusive ranges.
+int downloader_partition(int64_t size, unsigned workers, unsigned index,
+                         int64_t *start, int64_t *end);
+
+#endif //BLITZ_DOWNLOADER_H

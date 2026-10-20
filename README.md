@@ -1,0 +1,128 @@
+# Blitz
+
+Blitz is a cross-platform internet downloader I'm building in C. The goal is simple: download files faster than a normal browser download.
+
+The idea is to split a file into chunks, download those chunks at the same time using multiple threads, then assemble them into the complete file once everything is downloaded.
+
+I'm building the downloader first. A browser extension will come later so I can send downloads straight from the browser to Blitz.
+
+## How it will work
+
+1. Give Blitz a file URL.
+2. Check the file size and whether the server supports downloading parts of the file using HTTP range requests.
+3. Split the file into chunks and download them using multiple threads.
+4. Assemble the downloaded chunks into the final file.
+
+The speed improvement will depend on the server and your internet connection. Multiple threads won't make the connection itself faster, but they can help when a server limits the speed of each connection.
+
+## Current progress
+
+Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. The console menu can queue downloads, show history, resume failed or paused jobs, and pause safely when closing.
+
+There are three active download slots. Each parallel download uses up to ten workers with equal contiguous shares: a 1024 MB file gives each worker about 102.4 MB. Shares differ by at most one byte when rounding is needed. Each worker requests its share in pieces of up to 4 MiB, saving completed pieces as recovery checkpoints. Three active downloads can therefore use up to thirty transfer workers.
+
+Parallel transfers require a known size, range support, and a strong ETag so that pieces from different versions cannot be mixed. Other servers use one full-file request. Partial single-stream transfers restart from the beginning.
+
+## Planned
+
+- Add a Notcurses TUI and live progress display.
+- Add automatic retries and immediate request cancellation.
+- Validate Windows and Linux builds; current automated runs use macOS.
+- Add a browser extension to pass download links to Blitz.
+
+## Built with
+
+- C (C17)
+- CMake (currently requires 4.2 or newer)
+- libcurl 7.85 or newer, built with HTTP and HTTPS support
+- Python 3 for the local-server network tests
+
+## Building
+
+On macOS, CMake can use the libcurl supplied with the Xcode Command Line Tools or Xcode SDK. If it cannot find a suitable version, install one with `brew install curl` and configure with `-DCURL_ROOT="$(brew --prefix curl)"`.
+
+On Debian/Ubuntu, install the development package with `sudo apt install libcurl4-openssl-dev`. On Fedora, use `sudo dnf install libcurl-devel`. Check that your distribution provides libcurl 7.85 or newer; older releases may require an upgrade or a separate libcurl installation.
+
+On Windows, use a libcurl build matching your compiler and architecture, including its HTTPS backend. For example, with vcpkg and 64-bit MSVC, install `curl:x64-windows` and pass `-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake` to CMake, adjusting the path to your vcpkg checkout. In CLion, put this option in your CMake profile and reload the project. Keep any required runtime DLLs available when running Blitz.
+
+```sh
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+The `thread_tests`, `storage_tests`, `settings_tests`, `net_tests`, and `downloader_tests` targets can also be built independently. Run server-based tests through CTest so their Python runners manage temporary HTTP servers on `127.0.0.1`. Tests use temporary directories and local fixture data, including child-process termination and recovery; they do not use your history, Downloads folder, or public internet access.
+
+To build just the application without Python or test targets, configure with `-DBUILD_TESTING=OFF`. To keep thread tests but skip network tests, use `-DBLITZ_NETWORK_TESTS=OFF` instead.
+
+## Running Blitz
+
+Run the built `blitz` executable and choose:
+
+1. **New download**: enter a URL. Blitz saves a job ID and reserves a filename in Downloads.
+2. **History/queue**: view statuses, queue positions, saved bytes, paths, and errors.
+3. **Retry/resume by ID**: put a failed or paused job at the queue's tail, keeping its ID.
+4. **Start queue**: allow up to three queued/paused jobs to run. Additional jobs wait in FIFO order.
+5. **Exit**: if jobs are active, confirm whether to pause and exit or return to the menu.
+6. **Settings**: view/change the default download directory, reset it to the platform default, or choose a completion action.
+7. **Arm power action for this queue run**: explicitly authorize the saved Shutdown/Restart preference for this run.
+8. **Cancel/disarm power action**: cancel an arm or countdown. You can also enter `:cancel` at any input prompt.
+
+The queue always starts stopped, including after reopening Blitz. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; there is no live terminal repaint yet.
+
+Confirmed exit stops new requests and waits for requests already in progress to finish. Completed pieces are saved and unfinished jobs become `paused`. A full-file request or publication already in progress finishes before exit. EOF also requests a checkpointed exit. After a forced termination, jobs left `ongoing` become `failed` with an interruption message; select Retry/resume to recover them.
+
+## Persistent history and files
+
+Blitz keeps `downloads.csv`, `settings.ini`, `history.lock`, and `partials/<id>/<generation>/` in:
+
+| Platform | Application data |
+| --- | --- |
+| Windows | The user's LocalAppData folder, under `Blitz` |
+| macOS | `~/Library/Application Support/Blitz` |
+| Linux | `$XDG_DATA_HOME/blitz`, or `~/.local/share/blitz` |
+
+Finished files go to the platform's Downloads folder (including Linux XDG configuration and Windows redirected Known Folders). Explicit URL extensions are preserved. For extensionless short links, Blitz uses the redirected filename when it supplies an extension. Filenames are sanitized and numbered when necessary, and existing files are never overwritten during publication.
+
+For isolated profiles or development, override the directories explicitly:
+
+```sh
+./build/blitz --data-dir /absolute/path/to/history --downloads-dir /absolute/path/to/output
+```
+
+The CSV stores job IDs, queue order, URLs, destinations, statuses (`queued`, `ongoing`, `paused`, `completed`, `failed`), sizes, partition settings, generations, validators, errors, and timestamps. Fields support commas, quotes, and embedded newlines. Unknown schemas or malformed history cause an error and are preserved. A session lock prevents another process from using the same history simultaneously.
+
+Each successful CSV update replaces an entire synced snapshot atomically. Workers have separate files and send progress to the scheduler; only the scheduler updates history. A storage failure stops dispatch and requests a checkpointed shutdown.
+
+On resume, Blitz rechecks the effective URL, size, and strong ETag. Matching jobs reuse completed checkpoint files, even if CSV progress lagged when the process was killed. Unfinished temporary pieces are downloaded again. A changed identity starts a new generation; old parts cannot be reused under a new validator. Without reliable range/version support, Blitz restarts safely in one request.
+
+Assembly uses a bounded buffer and retains a complete ready file until final publication and the `completed` CSV update succeed. This also lets a retry recover after a crash between publication and the final history update.
+
+
+## Settings and completion actions
+
+Settings are global preferences stored beside history, protected by the same session lock. Missing settings use the platform Downloads directory and **Do nothing**. The versioned UTF-8 INI file quotes directory values and escapes backslashes, quotes, newlines, carriage returns, and tabs. Unsupported or malformed settings stop startup with an error and are preserved. Settings saves use a synced atomic replacement; failed validation or saving leaves the previous preferences active.
+
+The effective directory is the explicit `--downloads-dir` override, then the saved directory, then the platform default. Settings displays any active override. A custom directory must be absolute; Blitz creates it and checks that it can write there before saving. Changes apply to newly added jobs. Existing jobs keep their saved folder through redirects, retries, resuming, and filename collisions.
+
+The completion action is **Do nothing**, **Open file**, **Shut down**, or **Restart**. Action changes affect future completion events, including currently running jobs. Open file runs once after the final file is published and its completed history record is saved, using the final numbered path. Failed or paused jobs and historical completed records do not open files. Action errors appear separately in the console; they do not change a completed download into a failed download.
+
+Saving a power preference **does not arm it**. Add work, select **Arm power action for this queue run**, and start the queue. You can also arm while jobs are active. Empty queues cannot be armed. A queue run lasts from its first dispatch until all active and eligible waiting jobs have drained. A 60-second countdown starts only if at least one job completed and every job attempted during that run succeeded. Historical failures do not prevent a later successful run.
+
+Countdown notices update even while console input is idle. Use **Cancel/disarm** or type `:cancel` and press Enter, including at a nested settings prompt. New downloads/retries, settings updates, failures, storage errors, and closing Blitz disarm the action and cancel a pending countdown. Jobs added during a running period join that period, but require renewed explicit arming. Every launch starts disarmed. At expiry Blitz rechecks the queue, stops dispatch, consumes the arm, and issues one request. A queued request remains cancellable until the action worker claims it for the OS. OS rejection is reported without automatic retry. After issuance, the OS controls the request.
+
+Native integrations use argument arrays, without shell interpolation, `sudo`, or forced application closure:
+
+- **Windows:** ShellExecuteExW opens the file with its association. Power requests use ExitWindowsEx and require the account's shutdown privilege; unavailable privileges or rejected requests are reported. See [Microsoft's ExitWindowsEx documentation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-exitwindowsex).
+- **macOS:** `/usr/bin/open` opens files. Fixed System Events scripts run through `/usr/bin/osascript` for shutdown/restart. macOS may prompt for Automation access to System Events; denying permission produces an action error.
+- **Linux:** opening requires `xdg-open` and a working desktop association. Power requests use `systemctl --no-ask-password poweroff` or `reboot`; systemd and appropriate authorization are required. Blitz does not request interactive privilege elevation. See [systemctl documentation](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html).
+
+Launch and permission handling run on a separate action worker. Launcher exit statuses are monitored without blocking downloads or menu input. Closing Blitz does not wait for opened applications to close and suppresses actions that have not started.
+
+The settings suite covers defaults, escaped/Unicode paths, corruption, failed atomic saves, fake action execution, and monotonic timed waits. Downloader scenarios cover CLI precedence, saved-folder retention, durable completion ordering, action errors, queue-run success/failure, explicit arming, cancellation, pause/reopen, and idle expiry using an injected clock. A separate `blitz_console_tests` executable always uses fake OS calls and a controllable clock to test idle console notices and cancellation. All automated action tests use fakes; they never open files or perform real power operations. Windows and Linux native backends still require validation on those platforms.
+
+
+
+## Why I'm building it
+
+I wanted to build my own downloader and understand what goes on behind it: making network requests, working with threads, and writing the downloaded data to disk. This is me putting those pieces together in one project.

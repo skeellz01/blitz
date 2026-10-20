@@ -1,0 +1,1275 @@
+//
+// Created by Usman Yusuf on 20/10/2026.
+//
+
+#include "downloader.h"
+#include "file.h"
+#include "net.h"
+#include "thread.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct active_job active_job_t;
+typedef enum {
+    COMMAND_ADD, COMMAND_RESUME, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
+    COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ARM, COMMAND_DISARM, COMMAND_NOTICE,
+    EVENT_ACTION_BEGIN, EVENT_ACTION,
+    EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_FINISHED
+} message_kind_t;
+
+typedef struct action_job action_job_t;
+typedef struct notice_node notice_node_t;
+
+typedef struct message {
+    message_kind_t kind;
+    struct message *next;
+    int done;
+    int result;
+    char error[256];
+    const char *url;
+    uint64_t id;
+    active_job_t *job;
+    int64_t bytes;
+    int outcome;
+    char *destination;
+    downloader_snapshot_t *snapshot;
+    settings_t *settings;
+    const settings_t *new_settings;
+    char *override;
+    downloader_notice_t *notice;
+    action_job_t *action_job;
+} message_t;
+
+struct downloader {
+    db_t *database;
+    char *data_directory;
+    char *downloads_directory;
+    char *directory_override;
+    char *settings_path;
+    settings_t settings;
+    downloader_services_t services;
+    thread_pool_t *action_workers;
+    action_job_t *action_requests;
+    action_job_t *pending_power; // Protected by messages until native issue.
+    size_t action_starting;
+    int actions_stopping; // Protected by messages, including action workers.
+    notice_node_t *notices_head;
+    notice_node_t *notices_tail;
+    completion_action_t armed_action;
+    int run_active;
+    int run_failed;
+    size_t run_completed;
+    int countdown;
+    uint64_t deadline;
+    int64_t checkpoint_size;
+    thread_sync_t *messages;
+    message_t *head;
+    message_t *tail;
+    thread_pool_t *scheduler;
+    thread_pool_t *coordinators;
+    active_job_t *active[DOWNLOAD_ACTIVE_LIMIT];
+    size_t active_count;
+    int enabled;
+    int closing;
+    char fatal[256];
+};
+
+struct notice_node {
+    downloader_notice_t notice;
+    notice_node_t *next;
+};
+
+struct action_job {
+    downloader_t *context;
+    action_t action;
+    uint64_t id;
+    char *path;
+    actions_request_t *request;
+    action_job_t *next;
+};
+
+static uint64_t clock_ms(downloader_t *context) {
+    return context->services.monotonic_ms != NULL ?
+        context->services.monotonic_ms(context->services.clock_argument) : actions_monotonic_ms();
+}
+
+static void notify(downloader_t *context, downloader_notice_kind_t kind, uint64_t id,
+                   completion_action_t action, const char *text) {
+    notice_node_t *node = calloc(1, sizeof(*node));
+    if (node == NULL) return;
+    node->notice.kind = kind;
+    node->notice.id = id;
+    node->notice.action = action;
+    snprintf(node->notice.message, sizeof(node->notice.message), "%s", text);
+    if (context->notices_tail != NULL) context->notices_tail->next = node;
+    else context->notices_head = node;
+    context->notices_tail = node;
+}
+
+static void disarm(downloader_t *context, const char *reason) {
+    thread_sync_lock(context->messages);
+    int pending = context->pending_power != NULL;
+    completion_action_t action = context->armed_action;
+    if (pending && action == SETTINGS_ACTION_NONE) action = (completion_action_t) context->pending_power->action;
+    context->pending_power = NULL;
+    thread_sync_unlock(context->messages);
+    if (context->armed_action != SETTINGS_ACTION_NONE || context->countdown || pending)
+        notify(context, DOWNLOAD_NOTICE_DISARMED, 0, action, reason);
+    context->armed_action = SETTINGS_ACTION_NONE;
+    context->countdown = 0;
+}
+
+static int has_waiting(downloader_t *context) {
+    for (size_t i = 0; i < db_count(context->database); i++) {
+        db_status_t status = db_at(context->database, i)->status;
+        if (status == DB_QUEUED || status == DB_PAUSED) return 1;
+    }
+    return 0;
+}
+
+struct active_job {
+    downloader_t *context;
+    db_record_t record; // Coordinator-owned copy; workers only read the plan.
+    thread_sync_t *state;
+    int paused;
+    int failed;
+    char failure[256];
+    char *directory;
+};
+
+// Context open/close belong to the controlling thread. Enforcing the single
+// owner also prevents one context from cleaning up curl beneath another one.
+static int context_open;
+
+static int fail(downloader_error_t *error, const char *message) {
+    if (error != NULL) snprintf(error->message, sizeof(error->message), "%s", message);
+    return -1;
+}
+
+static int64_t now_seconds(void) {
+    time_t value = time(NULL);
+    return value < 0 ? 0 : (int64_t) value;
+}
+
+int downloader_partition(int64_t size, unsigned workers, unsigned index,
+                         int64_t *start, int64_t *end) {
+    if (size <= 0 || workers == 0 || workers > DOWNLOAD_WORKER_LIMIT ||
+        workers > size || index >= workers || start == NULL || end == NULL) return -1;
+    int64_t base = size / workers, extra = size % workers;
+    *start = base * index + (index < extra ? index : extra);
+    *end = *start + base + (index < extra ? 1 : 0) - 1;
+    return 0;
+}
+
+static void job_failure(active_job_t *job, const char *message) {
+    thread_sync_lock(job->state);
+    if (!job->failed) snprintf(job->failure, sizeof(job->failure), "%s", message);
+    job->failed = 1;
+    thread_sync_unlock(job->state);
+}
+
+static int job_stopped(active_job_t *job) {
+    thread_sync_lock(job->state);
+    int stopped = job->paused || job->failed;
+    thread_sync_unlock(job->state);
+    return stopped;
+}
+
+static void pause_active(downloader_t *context) {
+    for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) {
+        active_job_t *job = context->active[i];
+        if (job != NULL) {
+            thread_sync_lock(job->state);
+            job->paused = 1;
+            thread_sync_unlock(job->state);
+        }
+    }
+}
+
+static void storage_failure(downloader_t *context, const char *message) {
+    if (context->fatal[0] == '\0') snprintf(context->fatal, sizeof(context->fatal), "%s", message);
+    context->enabled = 0;
+    context->run_failed = 1;
+    disarm(context, "Power action disarmed after a storage error.");
+    pause_active(context);
+}
+
+// A message lives on the sender's stack until the scheduler acknowledges it.
+// Waiting releases the queue lock, allowing menu commands and other workers to
+// progress while this sender waits for its CSV checkpoint to become durable.
+static int send_message(downloader_t *context, message_t *message) {
+    thread_sync_lock(context->messages);
+    if (context->tail != NULL) context->tail->next = message;
+    else context->head = message;
+    context->tail = message;
+    thread_sync_broadcast(context->messages);
+    while (!message->done) thread_sync_wait(context->messages);
+    thread_sync_unlock(context->messages);
+    return message->result;
+}
+
+static void start_action(void *argument) {
+    action_job_t *job = argument;
+    downloader_t *context = job->context;
+    // Claim through the same queue as cancellation and closing. An accepted
+    // claim is the issue boundary; native permission handling then runs here.
+    message_t begin = {0};
+    begin.kind = EVENT_ACTION_BEGIN;
+    begin.action_job = job;
+    int allowed = send_message(context, &begin) == 0;
+    actions_error_t error = {0};
+    if (allowed) job->request = actions_start(job->action, job->path,
+        context->services.executor.execute != NULL ? &context->services.executor : NULL, &error);
+    message_t message = {0};
+    message.kind = EVENT_ACTION;
+    message.action_job = job;
+    message.outcome = allowed ? (job->request != NULL ? 0 : -1) : 1;
+    snprintf(message.error, sizeof(message.error), "%s", error.message);
+    send_message(context, &message);
+}
+
+static void free_action(action_job_t *job) {
+    actions_release(job->request);
+    free(job->path);
+    free(job);
+}
+
+static void queue_action(downloader_t *context, completion_action_t action,
+                         uint64_t id, const char *path) {
+    if (context->closing) return;
+    action_job_t *job = calloc(1, sizeof(*job));
+    if (job != NULL) {
+        job->context = context;
+        job->action = action == SETTINGS_ACTION_OPEN_FILE ? ACTION_OPEN_FILE :
+                      action == SETTINGS_ACTION_SHUTDOWN ? ACTION_SHUTDOWN : ACTION_RESTART;
+        job->id = id;
+        job->path = path != NULL ? file_string_copy(path) : NULL;
+    }
+    int valid = job != NULL && (path == NULL || job->path != NULL);
+    // The power expiry caller holds messages while installing this token.
+    // Open-file requests do not use the token and can be submitted independently.
+    if (valid && action != SETTINGS_ACTION_OPEN_FILE) context->pending_power = job;
+    if (!valid || thread_pool_submit(context->action_workers, start_action, job) != 0) {
+        if (action != SETTINGS_ACTION_OPEN_FILE) context->pending_power = NULL;
+        if (job != NULL) free_action(job);
+        notify(context, DOWNLOAD_NOTICE_ACTION_FAILED, id, action, "Unable to queue completion action; the download remains completed.");
+        return;
+    }
+    context->action_starting++;
+}
+
+static void poll_actions(downloader_t *context) {
+    action_job_t **link = &context->action_requests;
+    while (*link != NULL) {
+        action_job_t *job = *link;
+        actions_error_t error = {0};
+        int result = context->closing ? 1 : actions_poll(job->request, &error);
+        if (result == 0) { link = &job->next; continue; }
+        if (!context->closing) notify(context,
+            result < 0 ? DOWNLOAD_NOTICE_ACTION_FAILED : DOWNLOAD_NOTICE_ACTION_ACCEPTED,
+            job->id, (completion_action_t) job->action,
+            result < 0 ? error.message : "Completion action accepted by the OS launcher.");
+        *link = job->next;
+        free_action(job);
+    }
+}
+
+// A queue period includes all work dispatched before it next becomes empty.
+// Settings and new work can disarm a period without changing its download state.
+static void check_power(downloader_t *context) {
+    if (context->run_active && context->active_count == 0 && !has_waiting(context)) {
+        context->run_active = 0;
+        if (!context->closing && !context->run_failed && context->run_completed != 0 &&
+            context->armed_action != SETTINGS_ACTION_NONE) {
+            uint64_t now = clock_ms(context);
+            context->deadline = now <= UINT64_MAX - 60000 ? now + 60000 : UINT64_MAX;
+            context->countdown = 1;
+            notify(context, DOWNLOAD_NOTICE_COUNTDOWN, 0, context->armed_action,
+                   "Queue completed successfully. Power action in 60 seconds. Select 8 or type :cancel to cancel.");
+        } else disarm(context, "Power action disarmed: the queue run did not complete successfully.");
+    }
+    if (!context->countdown || clock_ms(context) < context->deadline) return;
+    // Process queued cancellation/new-work commands before consuming the arm.
+    thread_sync_lock(context->messages);
+    if (context->head != NULL) {
+        thread_sync_unlock(context->messages);
+        return;
+    }
+    if (context->closing || context->fatal[0] != 0 || context->active_count != 0 || has_waiting(context)) {
+        thread_sync_unlock(context->messages);
+        disarm(context, "Power action cancelled because the queue changed.");
+        return;
+    }
+    completion_action_t action = context->armed_action;
+    context->countdown = 0;
+    context->armed_action = SETTINGS_ACTION_NONE;
+    context->enabled = 0;
+    queue_action(context, action, 0, NULL); // Consume before issuing, even on rejection.
+    thread_sync_unlock(context->messages);
+}
+
+static int event(active_job_t *job, message_kind_t kind, int64_t bytes, int outcome) {
+    message_t message = {0};
+    message.kind = kind;
+    message.job = job;
+    message.bytes = bytes;
+    message.outcome = outcome;
+    int result = send_message(job->context, &message);
+    if (result != 0) job_failure(job, message.error);
+    return result;
+}
+
+static char* generation_directory(downloader_t *context, uint64_t id, uint64_t generation) {
+    char relative[96];
+    snprintf(relative, sizeof(relative), "partials/%" PRIu64 "/%" PRIu64, id, generation);
+    return file_join(context->data_directory, relative);
+}
+
+static char* piece_path(active_job_t *job, int64_t start, int64_t end) {
+    char name[96];
+    snprintf(name, sizeof(name), "%020" PRId64 "-%020" PRId64 ".part", start, end);
+    return file_join(job->directory, name);
+}
+
+static char* temporary_path(const char *path) {
+    size_t length = strlen(path);
+    char *temporary = length <= SIZE_MAX - 5 ? malloc(length + 5) : NULL;
+    if (temporary != NULL) snprintf(temporary, length + 5, "%s.tmp", path);
+    return temporary;
+}
+
+static int valid_part(const char *path, int64_t expected, file_error_t *error) {
+    int64_t length;
+    int result = file_size(path, &length, error);
+    if (result == 1) return 0;
+    if (result < 0) return -1;
+    if (length == expected) return 1;
+    return file_remove(path, error) == 0 ? 0 : -1;
+}
+
+// Completed names are only created after the bytes have been validated, synced,
+// and closed. A killed process can leave .tmp files, but they are never reused.
+static int scan_parts(active_job_t *job, int64_t *completed) {
+    *completed = 0;
+    file_error_t error = {0};
+    for (unsigned worker = 0; worker < job->record.worker_count; worker++) {
+        int64_t start, end;
+        if (downloader_partition(job->record.total_size, job->record.worker_count, worker, &start, &end) != 0) {
+            job_failure(job, "The saved worker partition is invalid.");
+            return -1;
+        }
+        while (start <= end) {
+            int64_t length = end - start + 1;
+            if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
+            char *path = piece_path(job, start, start + length - 1);
+            if (path == NULL) { job_failure(job, "Unable to allocate checkpoint path."); return -1; }
+            int found = valid_part(path, length, &error);
+            free(path);
+            if (found < 0) { job_failure(job, error.message); return -1; }
+            if (found) *completed += length;
+            start += length;
+        }
+    }
+    return 0;
+}
+
+typedef struct { active_job_t *job; unsigned index; } worker_t;
+
+static void download_share(void *argument) {
+    worker_t *worker = argument;
+    active_job_t *job = worker->job;
+    int64_t start, end;
+    if (downloader_partition(job->record.total_size, job->record.worker_count, worker->index, &start, &end) != 0) {
+        job_failure(job, "The saved worker partition is invalid.");
+        return;
+    }
+    while (start <= end && !job_stopped(job)) {
+        int64_t length = end - start + 1;
+        if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
+        char *path = piece_path(job, start, start + length - 1);
+        char *temporary = path != NULL ? temporary_path(path) : NULL;
+        file_error_t file_error = {0};
+        net_error_t net_error = {0};
+        if (temporary == NULL) {
+            free(path);
+            job_failure(job, "Unable to allocate checkpoint path.");
+            return;
+        }
+        int found = valid_part(path, length, &file_error);
+        if (found < 0) job_failure(job, file_error.message);
+        if (found == 0) {
+            FILE *output = file_open(temporary, "wb", &file_error);
+            int result = -1;
+            if (output == NULL) job_failure(job, file_error.message);
+            else {
+                result = net_download_range_guarded(job->record.effective_url, job->record.etag,
+                    job->record.total_size, start, start + length - 1, output, &net_error);
+                if (result != 0) job_failure(job, net_error.message);
+                if (result == 0 && file_sync(output, &file_error) != 0) {
+                    result = -1;
+                    job_failure(job, file_error.message);
+                }
+                if (fclose(output) != 0) { result = -1; job_failure(job, "Unable to close checkpoint file."); }
+                if (result == 0 && file_replace(temporary, path, &file_error) != 0) {
+                    result = -1;
+                    job_failure(job, file_error.message);
+                }
+                if (result == 0) event(job, EVENT_CHECKPOINT, length, 0);
+            }
+        }
+        free(temporary);
+        free(path);
+        start += length;
+    }
+}
+
+static int assemble(active_job_t *job, const char *ready) {
+    file_error_t error = {0};
+    char *temporary = temporary_path(ready);
+    FILE *output = temporary != NULL ? file_open(temporary, "wb", &error) : NULL;
+    if (output == NULL) {
+        free(temporary);
+        job_failure(job, error.message[0] != '\0' ? error.message : "Unable to allocate assembly path.");
+        return -1;
+    }
+    int result = 0;
+    int64_t assembled = 0;
+    for (unsigned worker = 0; worker < job->record.worker_count && result == 0; worker++) {
+        int64_t start, end;
+        if (downloader_partition(job->record.total_size, job->record.worker_count, worker, &start, &end) != 0) {
+            result = -1;
+            break;
+        }
+        while (start <= end && result == 0) {
+            int64_t length = end - start + 1;
+            if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
+            char *path = piece_path(job, start, start + length - 1);
+            int64_t actual;
+            if (path == NULL || file_size(path, &actual, &error) != 0 || actual != length ||
+                file_append(output, path, &error) != 0) result = -1;
+            free(path);
+            assembled += length;
+            start += length;
+        }
+    }
+    if (assembled != job->record.total_size) result = -1;
+    if (result == 0) result = file_sync(output, &error);
+    if (fclose(output) != 0) result = -1;
+    if (result == 0) result = file_replace(temporary, ready, &error);
+    free(temporary);
+    if (result != 0) job_failure(job, error.message[0] != '\0' ? error.message : "Unable to assemble the complete file.");
+    return result;
+}
+
+static int full_download(active_job_t *job, const char *ready) {
+    char *temporary = temporary_path(ready);
+    file_error_t file_error = {0};
+    net_error_t net_error = {0};
+    FILE *output = temporary != NULL ? file_open(temporary, "wb", &file_error) : NULL;
+    if (output == NULL) {
+        free(temporary);
+        job_failure(job, file_error.message[0] != '\0' ? file_error.message : "Unable to allocate download path.");
+        return -1;
+    }
+    // One full request is safe even without a validator. Its actual size becomes
+    // authoritative if the metadata probe was unknown or changed in the meantime.
+    int result = net_download_file(job->record.url, output, &net_error);
+    if (result != 0) job_failure(job, net_error.message);
+    if (result == 0 && file_sync(output, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
+    if (fclose(output) != 0) { result = -1; job_failure(job, "Unable to close downloaded file."); }
+    int64_t size = 0;
+    if (result == 0 && file_size(temporary, &size, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
+    if (result == 0) {
+        job->record.total_size = size;
+        job->record.completed_bytes = size;
+        result = event(job, EVENT_PLAN, 0, 0);
+    }
+    if (result == 0 && file_replace(temporary, ready, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
+    free(temporary);
+    return result;
+}
+
+static int choose_new_destination(active_job_t *job) {
+    message_t message = {0};
+    message.kind = EVENT_DESTINATION;
+    message.job = job;
+    if (send_message(job->context, &message) != 0) {
+        job_failure(job, message.error);
+        return -1;
+    }
+    free(job->record.destination);
+    job->record.destination = message.destination;
+    return 0;
+}
+
+static int resolve_destination_name(active_job_t *job) {
+    char *original = file_download_name(job->record.url);
+    char *preferred = file_download_name_resolved(job->record.url, job->record.effective_url);
+    if (original == NULL || preferred == NULL) {
+        free(original);
+        free(preferred);
+        job_failure(job, "Unable to allocate the resolved download name.");
+        return -1;
+    }
+    // The initial reservation precedes HTTP probing. Once redirects are known,
+    // reserve the real filename through the scheduler so CSV and collision
+    // handling agree. Already-resolved resumes keep their numbered destination.
+    const char *current = strrchr(job->record.destination, '/');
+    current = current != NULL ? current + 1 : job->record.destination;
+#ifdef _WIN32
+    const char *backslash = strrchr(current, '\\');
+    if (backslash != NULL) current = backslash + 1;
+#endif
+    const char *current_extension = strrchr(current, '.');
+    const char *preferred_extension = strrchr(preferred, '.');
+    int update = strcmp(original, preferred) != 0 && preferred_extension != NULL &&
+        (current_extension == NULL || strcmp(current_extension, preferred_extension) != 0);
+    free(original);
+    free(preferred);
+    return update ? choose_new_destination(job) : 0;
+}
+
+static int publish(active_job_t *job, const char *ready) {
+    file_error_t error = {0};
+    for (;;) {
+        int exists = file_exists(job->record.destination, &error);
+        if (exists < 0) { job_failure(job, error.message); return -1; }
+        if (exists) {
+            int64_t size;
+            if (file_size(job->record.destination, &size, NULL) == 0 && size == job->record.total_size &&
+                file_compare(ready, job->record.destination, &error) == 1) return 0;
+            if (choose_new_destination(job) != 0) return -1;
+            continue;
+        }
+        // The final temporary is on the destination filesystem. Exclusive open
+        // also protects unrelated files that happen to have our temporary name.
+        char *temporary = NULL;
+        FILE *output = NULL;
+        size_t capacity = strlen(job->record.destination) + 96;
+        temporary = malloc(capacity);
+        if (temporary == NULL) { job_failure(job, "Unable to allocate publication path."); return -1; }
+        for (uint64_t attempt = 0; ; attempt++) {
+            snprintf(temporary, capacity, "%s.blitz-%" PRIu64 "-%" PRIu64 ".tmp",
+                     job->record.destination, job->record.id, attempt);
+            output = file_open(temporary, "wbx", &error);
+            if (output != NULL || errno != EEXIST || attempt == UINT64_MAX) break;
+        }
+        int result = -1;
+        if (output != NULL) {
+            result = file_append(output, ready, &error);
+            if (result == 0) result = file_sync(output, &error);
+            if (fclose(output) != 0) result = -1;
+            if (result == 0) result = file_publish(temporary, job->record.destination, &error);
+            // Ready data remains until the completed CSV update is acknowledged.
+            file_remove(temporary, NULL);
+        }
+        free(temporary);
+        if (result == 0) return 0;
+        if (result == 1) {
+            if (choose_new_destination(job) != 0) return -1;
+        } else {
+            job_failure(job, error.message[0] != '\0' ? error.message : "Unable to publish downloaded file.");
+            return -1;
+        }
+    }
+}
+
+static int prepare_job(active_job_t *job) {
+    net_resource_info_t info = {0};
+    net_error_t net_error = {0};
+    if (net_get_resource_info(job->record.url, &info, &net_error) != 0) {
+        job_failure(job, net_error.message);
+        return -1;
+    }
+    int parallel = info.file.size > 0 && info.file.supports_ranges && info.etag[0] == '"';
+    int reuse = parallel && job->record.generation != 0 && job->record.checkpoint_size > 0 &&
+        job->record.total_size == info.file.size && strcmp(job->record.etag, info.etag) == 0 &&
+        strcmp(job->record.effective_url, info.effective_url) == 0;
+    uint64_t old_generation = job->record.generation;
+    if (!reuse && old_generation == UINT64_MAX) {
+        net_resource_info_clear(&info);
+        job_failure(job, "Download generations are exhausted.");
+        return -1;
+    }
+    if (!reuse) job->record.generation++;
+    job->record.total_size = info.file.size;
+    if (!reuse) {
+        job->record.worker_count = parallel ? (unsigned) (info.file.size < 10 ? info.file.size : 10) : 1;
+        job->record.checkpoint_size = parallel ? job->context->checkpoint_size : 0;
+    }
+    free(job->record.effective_url);
+    free(job->record.etag);
+    job->record.effective_url = info.effective_url;
+    job->record.etag = info.etag;
+    info.effective_url = NULL;
+    info.etag = NULL;
+    net_resource_info_clear(&info);
+    job->record.completed_bytes = 0;
+    free(job->directory);
+    job->directory = generation_directory(job->context, job->record.id, job->record.generation);
+    if (job->directory == NULL) { job_failure(job, "Unable to allocate partial directory."); return -1; }
+    file_error_t file_error = {0};
+    if (file_make_dirs(job->directory, &file_error) != 0) { job_failure(job, file_error.message); return -1; }
+    if (reuse && scan_parts(job, &job->record.completed_bytes) != 0) return -1;
+    if (event(job, EVENT_PLAN, 0, 0) != 0) return -1;
+    if (resolve_destination_name(job) != 0) return -1;
+    // Commit the new generation first. A crash during cleanup cannot associate
+    // old bytes with the new validator, even if cleanup is only partly complete.
+    if (!reuse && old_generation != 0) {
+        char *old = generation_directory(job->context, job->record.id, old_generation);
+        if (old != NULL) file_remove_tree(old, NULL);
+        free(old);
+    }
+    return 0;
+}
+
+static void coordinate_download(void *argument) {
+    active_job_t *job = argument;
+    file_error_t error = {0};
+    char *ready = NULL;
+    int recovered = 0;
+    if (job->record.generation != 0) {
+        job->directory = generation_directory(job->context, job->record.id, job->record.generation);
+        ready = job->directory != NULL ? file_join(job->directory, "ready.bin") : NULL;
+        int64_t size;
+        int found = ready != NULL ? file_size(ready, &size, &error) : -1;
+        if (found == 0 && job->record.total_size >= 0 && size == job->record.total_size) recovered = 1;
+        else if (found < 0) job_failure(job, error.message[0] != '\0' ? error.message : "Unable to inspect ready file.");
+    }
+    if (!recovered && !job_stopped(job) && prepare_job(job) == 0) {
+        free(ready);
+        ready = file_join(job->directory, "ready.bin");
+        if (ready == NULL) job_failure(job, "Unable to allocate ready path.");
+        else if (job->record.checkpoint_size == 0) {
+            if (!job_stopped(job) && full_download(job, ready) == 0) recovered = 1;
+        } else if (!job_stopped(job)) {
+            thread_pool_t *workers = thread_pool_create(job->record.worker_count);
+            worker_t tasks[DOWNLOAD_WORKER_LIMIT];
+            if (workers == NULL) job_failure(job, "Unable to create transfer workers.");
+            else {
+                for (unsigned i = 0; i < job->record.worker_count; i++) {
+                    tasks[i].job = job;
+                    tasks[i].index = i;
+                    if (thread_pool_submit(workers, download_share, &tasks[i]) != 0) {
+                        job_failure(job, "Unable to submit transfer worker.");
+                        break;
+                    }
+                }
+                thread_pool_destroy(workers);
+                if (!job_stopped(job) && assemble(job, ready) == 0) recovered = 1;
+            }
+        }
+    }
+    int outcome;
+    if (recovered) outcome = publish(job, ready) == 0 ? 0 : -1;
+    else {
+        thread_sync_lock(job->state);
+        outcome = job->failed ? -1 : 1;
+        thread_sync_unlock(job->state);
+    }
+    int committed = event(job, EVENT_FINISHED, 0, outcome);
+    if (outcome == 0 && committed == 0) {
+        char relative[64];
+        snprintf(relative, sizeof(relative), "partials/%" PRIu64, job->record.id);
+        char *root = file_join(job->context->data_directory, relative);
+        if (root != NULL) file_remove_tree(root, NULL);
+        free(root);
+    }
+    free(ready);
+    free(job->directory);
+    db_record_clear(&job->record);
+    thread_sync_destroy(job->state);
+    free(job);
+}
+
+static int save_record(downloader_t *context, db_record_t *record, char *error) {
+    db_error_t db_error = {0};
+    record->updated_at = now_seconds();
+    if (db_update(context->database, record, &db_error) != 0) {
+        snprintf(error, 256, "%s", db_error.message);
+        storage_failure(context, db_error.message);
+        return -1;
+    }
+    return 0;
+}
+
+static char* reserve_destination(downloader_t *context, const char *url, const char *effective_url,
+                                 const char *directory, uint64_t own_id, char *error) {
+    char *base = file_download_name_resolved(url, effective_url);
+    if (base == NULL) { snprintf(error, 256, "Unable to allocate download name."); return NULL; }
+    char *chosen = NULL;
+    for (uint64_t suffix = 0; ; suffix++) {
+        char *name = file_numbered_name(base, suffix);
+        char *path = name != NULL ? file_join(directory, name) : NULL;
+        free(name);
+        if (path == NULL) { snprintf(error, 256, "Unable to allocate destination path."); break; }
+        file_error_t file_error = {0};
+        int used = file_exists(path, &file_error);
+        if (used < 0) { snprintf(error, 256, "%s", file_error.message); free(path); break; }
+        for (size_t i = 0; i < db_count(context->database) && !used; i++) {
+            const db_record_t *record = db_at(context->database, i);
+            if (record->id != own_id && strcmp(record->destination, path) == 0) used = 1;
+        }
+        if (!used) { chosen = path; break; }
+        free(path);
+        if (suffix == UINT64_MAX) { snprintf(error, 256, "Filename suffixes are exhausted."); break; }
+    }
+    free(base);
+    return chosen;
+}
+
+static int create_record(downloader_t *context, message_t *message) {
+    if (message->url == NULL || *message->url == '\0') {
+        snprintf(message->error, 256, "A download URL is required.");
+        return -1;
+    }
+    db_error_t db_error = {0};
+    db_record_t record = {0};
+    if (db_next_numbers(context->database, &record.id, &record.queue_order, &db_error) != 0) {
+        snprintf(message->error, 256, "%s", db_error.message);
+        return -1;
+    }
+    record.url = file_string_copy(message->url);
+    record.effective_url = file_string_copy("");
+    record.etag = file_string_copy("");
+    record.error = file_string_copy("");
+    record.destination = reserve_destination(context, message->url, NULL, context->downloads_directory, 0, message->error);
+    record.status = DB_QUEUED;
+    record.total_size = -1;
+    record.created_at = record.updated_at = now_seconds();
+    int result = -1;
+    if (record.url == NULL || record.effective_url == NULL || record.etag == NULL || record.error == NULL) {
+        snprintf(message->error, 256, "Unable to allocate download record.");
+    } else if (record.destination != NULL) {
+        result = db_insert(context->database, &record, &db_error);
+        if (result != 0) { snprintf(message->error, 256, "%s", db_error.message); storage_failure(context, db_error.message); }
+        else message->id = record.id;
+    }
+    db_record_clear(&record);
+    return result;
+}
+
+static int copy_for_id(downloader_t *context, uint64_t id, db_record_t *record, char *error) {
+    const db_record_t *saved = NULL;
+    if (db_get(context->database, id, &saved, NULL) != 0) { snprintf(error, 256, "Download ID not found."); return -1; }
+    if (db_record_copy(record, saved) != 0) { snprintf(error, 256, "Unable to copy download record."); return -1; }
+    return 0;
+}
+
+static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *error) {
+    downloader_snapshot_t copy = {0};
+    size_t count = db_count(context->database);
+    copy.records = count <= SIZE_MAX / sizeof(db_record_t) ? calloc(count ? count : 1, sizeof(db_record_t)) : NULL;
+    if (copy.records == NULL) { snprintf(error, 256, "Unable to allocate history snapshot."); return -1; }
+    for (size_t i = 0; i < count; i++) {
+        if (db_record_copy(&copy.records[i], db_at(context->database, i)) != 0) {
+            downloader_snapshot_clear(&copy);
+            snprintf(error, 256, "Unable to copy history snapshot.");
+            return -1;
+        }
+        copy.count++;
+    }
+    copy.active = context->active_count;
+    copy.queue_running = context->enabled;
+    copy.pending_actions = context->action_starting;
+    for (action_job_t *job = context->action_requests; job != NULL; job = job->next) copy.pending_actions++;
+    copy.armed_action = context->armed_action;
+    uint64_t now = clock_ms(context);
+    copy.countdown_ms = !context->countdown ? -1 : now >= context->deadline ? 0 : (int64_t) (context->deadline - now);
+    snprintf(copy.error, sizeof(copy.error), "%s", context->fatal);
+    *output = copy;
+    return 0;
+}
+
+static int handle_event(downloader_t *context, message_t *message) {
+    active_job_t *job = message->job;
+    db_record_t record = {0};
+    if (copy_for_id(context, job->record.id, &record, message->error) != 0) {
+        storage_failure(context, message->error);
+        if (message->kind == EVENT_FINISHED) {
+            for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) {
+                if (context->active[i] == job) { context->active[i] = NULL; context->active_count--; break; }
+            }
+        }
+        return -1;
+    }
+    int result = 0;
+    if (message->kind == EVENT_PLAN) {
+        db_record_clear(&record);
+        if (db_record_copy(&record, &job->record) != 0) {
+            snprintf(message->error, 256, "Unable to copy checkpoint plan.");
+            result = -1;
+        }
+    } else if (message->kind == EVENT_CHECKPOINT) {
+        if (message->bytes <= 0 || record.total_size < 0 || message->bytes > record.total_size - record.completed_bytes) {
+            snprintf(message->error, 256, "Checkpoint progress is inconsistent.");
+            result = -1;
+        } else record.completed_bytes += message->bytes;
+    } else if (message->kind == EVENT_DESTINATION) {
+        char *directory = file_parent(record.destination);
+        char *destination = directory != NULL ? reserve_destination(context, record.url, record.effective_url,
+                                                                    directory, record.id, message->error) : NULL;
+        free(directory);
+        if (destination == NULL && message->error[0] == 0) snprintf(message->error, 256, "Unable to resolve the saved destination directory.");
+        if (destination == NULL) result = -1;
+        else {
+            free(record.destination);
+            record.destination = destination;
+            message->destination = file_string_copy(destination);
+            if (message->destination == NULL) { snprintf(message->error, 256, "Unable to copy destination."); result = -1; }
+        }
+    } else {
+        record.status = message->outcome == 0 ? DB_COMPLETED : message->outcome == 1 ? DB_PAUSED : DB_FAILED;
+        free(record.error);
+        thread_sync_lock(job->state);
+        record.error = file_string_copy(message->outcome == 0 ? "" : message->outcome == 1 ?
+                                      "Paused at a checkpoint boundary." : job->failure);
+        thread_sync_unlock(job->state);
+        if (message->outcome == 0) {
+            record.total_size = job->record.total_size;
+            record.completed_bytes = record.total_size;
+        }
+        if (record.error == NULL) { snprintf(message->error, 256, "Unable to copy download result."); result = -1; }
+    }
+    if (result == 0 && context->fatal[0] == '\0') result = save_record(context, &record, message->error);
+    else if (context->fatal[0] != '\0') { snprintf(message->error, 256, "%s", context->fatal); result = -1; }
+    if (result != 0 && message->kind == EVENT_PLAN) storage_failure(context, message->error);
+    if (message->kind == EVENT_FINISHED) {
+        if (result == 0 && message->outcome == 0) {
+            context->run_completed++;
+            notify(context, DOWNLOAD_NOTICE_COMPLETED, record.id, SETTINGS_ACTION_NONE, record.destination);
+            // Publication and the completed CSV commit both succeeded. The
+            // action takes its own path copy; the coordinator may now free job.
+            if (!context->closing && context->settings.completion_action == SETTINGS_ACTION_OPEN_FILE)
+                queue_action(context, SETTINGS_ACTION_OPEN_FILE, record.id, record.destination);
+        } else {
+            context->run_failed = 1;
+            disarm(context, "Power action disarmed after a failed or interrupted download.");
+        }
+    }
+    db_record_clear(&record);
+    if (result != 0) { free(message->destination); message->destination = NULL; }
+    if (message->kind == EVENT_FINISHED) {
+        for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) {
+            if (context->active[i] == job) { context->active[i] = NULL; context->active_count--; break; }
+        }
+    }
+    return result;
+}
+
+static void dispatch(downloader_t *context) {
+    while (context->enabled && !context->closing && context->fatal[0] == '\0' &&
+           context->active_count < DOWNLOAD_ACTIVE_LIMIT) {
+        const db_record_t *next = NULL;
+        for (size_t i = 0; i < db_count(context->database); i++) {
+            const db_record_t *record = db_at(context->database, i);
+            if ((record->status == DB_QUEUED || record->status == DB_PAUSED) &&
+                (next == NULL || record->queue_order < next->queue_order)) next = record;
+        }
+        if (next == NULL) break;
+        if (!context->run_active) {
+            context->run_active = 1;
+            context->run_failed = 0;
+            context->run_completed = 0;
+        }
+        active_job_t *job = calloc(1, sizeof(active_job_t));
+        if (job == NULL) { storage_failure(context, "Unable to allocate active download."); break; }
+        job->context = context;
+        job->state = thread_sync_create();
+        if (job->state == NULL || db_record_copy(&job->record, next) != 0) {
+            thread_sync_destroy(job->state);
+            free(job);
+            storage_failure(context, "Unable to allocate active download state.");
+            break;
+        }
+        job->record.status = DB_ONGOING;
+        free(job->record.error);
+        job->record.error = file_string_copy("");
+        char error[256] = {0};
+        if (job->record.error == NULL || save_record(context, &job->record, error) != 0) {
+            storage_failure(context, error[0] != '\0' ? error : "Unable to allocate download state.");
+            db_record_clear(&job->record);
+            thread_sync_destroy(job->state);
+            free(job);
+            break;
+        }
+        size_t slot = 0;
+        while (context->active[slot] != NULL) slot++;
+        context->active[slot] = job;
+        context->active_count++;
+        if (thread_pool_submit(context->coordinators, coordinate_download, job) != 0) {
+            context->active[slot] = NULL;
+            context->active_count--;
+            context->run_failed = 1;
+            disarm(context, "Power action disarmed after a coordinator failure.");
+            job->record.status = DB_FAILED;
+            free(job->record.error);
+            job->record.error = file_string_copy("Unable to submit download coordinator.");
+            if (job->record.error == NULL || save_record(context, &job->record, error) != 0) storage_failure(context, "Unable to save coordinator failure.");
+            db_record_clear(&job->record);
+            thread_sync_destroy(job->state);
+            free(job);
+        }
+    }
+}
+
+static void acknowledge(downloader_t *context, message_t *message) {
+    thread_sync_lock(context->messages);
+    message->done = 1;
+    thread_sync_broadcast(context->messages);
+    thread_sync_unlock(context->messages);
+}
+
+static int update_settings(downloader_t *context, const settings_t *settings, char *error) {
+    settings_t copy = {0};
+    settings_error_t detail = {0};
+    if (settings_copy(&copy, settings, &detail) != 0) {
+        snprintf(error, 256, "%s", detail.message);
+        return -1;
+    }
+    char *directory = file_string_copy(context->directory_override[0] != 0 ?
+                                      context->directory_override : copy.download_directory);
+    if (directory == NULL) { settings_clear(&copy); snprintf(error, 256, "Unable to copy download directory."); return -1; }
+    if (settings_save(context->settings_path, &copy, &detail) != 0) {
+        settings_clear(&copy);
+        free(directory);
+        snprintf(error, 256, "%s", detail.message);
+        return -1;
+    }
+    settings_clear(&context->settings);
+    context->settings = copy;
+    free(context->downloads_directory);
+    context->downloads_directory = directory;
+    return 0;
+}
+
+static void scheduler_loop(void *argument) {
+    downloader_t *context = argument;
+    message_t *close_request = NULL;
+    for (;;) {
+        thread_sync_lock(context->messages);
+        if (context->head == NULL) thread_sync_wait_for(context->messages, 100);
+        message_t *message = context->head;
+        if (message != NULL) {
+            context->head = message->next;
+            if (context->head == NULL) context->tail = NULL;
+        }
+        thread_sync_unlock(context->messages);
+        if (message == NULL) {
+            poll_actions(context);
+            check_power(context);
+            continue;
+        }
+        if (message->kind == EVENT_ACTION_BEGIN) {
+            action_job_t *job = message->action_job;
+            int power = job->action != ACTION_OPEN_FILE;
+            thread_sync_lock(context->messages);
+            int allowed = !context->actions_stopping && (!power || context->pending_power == job);
+            if (power && context->pending_power == job) context->pending_power = NULL;
+            thread_sync_unlock(context->messages);
+            message->result = allowed ? 0 : 1;
+            if (allowed && power) notify(context, DOWNLOAD_NOTICE_ACTION_ISSUED, 0,
+                (completion_action_t) job->action,
+                "Power request issued. Cancellation is no longer available for this OS request.");
+        } else if (message->kind == EVENT_ACTION) {
+            action_job_t *job = message->action_job;
+            context->action_starting--;
+            if (message->outcome == 0 && !context->closing) {
+                job->next = context->action_requests;
+                context->action_requests = job;
+            } else {
+                if (message->outcome < 0 && !context->closing)
+                    notify(context, DOWNLOAD_NOTICE_ACTION_FAILED, job->id, (completion_action_t) job->action, message->error);
+                free_action(job);
+            }
+        } else if (message->kind >= EVENT_PLAN) {
+            message->result = handle_event(context, message);
+        } else if (message->kind == COMMAND_HISTORY) {
+            message->result = snapshot(context, message->snapshot, message->error);
+        } else if (message->kind == COMMAND_CLOSE) {
+            context->closing = 1;
+            thread_sync_lock(context->messages);
+            context->actions_stopping = 1;
+            thread_sync_unlock(context->messages);
+            disarm(context, "Power action cancelled because Blitz is closing.");
+            context->enabled = 0;
+            pause_active(context);
+            close_request = message;
+        } else if (message->kind == COMMAND_GET_SETTINGS) {
+            settings_error_t detail = {0};
+            message->result = settings_copy(message->settings, &context->settings, &detail);
+            if (message->result == 0) {
+                message->override = file_string_copy(context->directory_override);
+                if (message->override == NULL) { settings_clear(message->settings); message->result = -1; }
+            }
+            if (message->result != 0) snprintf(message->error, 256, "Unable to copy settings.");
+        } else if (message->kind == COMMAND_NOTICE) {
+            notice_node_t *node = context->notices_head;
+            if (node != NULL) {
+                *message->notice = node->notice;
+                context->notices_head = node->next;
+                if (context->notices_head == NULL) context->notices_tail = NULL;
+                free(node);
+                message->result = 1;
+            }
+        } else if (message->kind == COMMAND_DISARM) {
+            disarm(context, "Power action cancelled by the user.");
+        } else if (context->fatal[0] != '\0') {
+            snprintf(message->error, 256, "%s", context->fatal);
+            message->result = -1;
+        } else if (message->kind == COMMAND_SET_SETTINGS) {
+            disarm(context, "Power action cancelled because settings changed.");
+            message->result = update_settings(context, message->new_settings, message->error);
+        } else if (message->kind == COMMAND_ARM) {
+            completion_action_t action = context->settings.completion_action;
+            if (action != SETTINGS_ACTION_SHUTDOWN && action != SETTINGS_ACTION_RESTART) {
+                snprintf(message->error, 256, "Select Shut down or Restart in Settings first.");
+                message->result = -1;
+            } else if (context->active_count == 0 && !has_waiting(context)) {
+                snprintf(message->error, 256, "Cannot arm an empty queue.");
+                message->result = -1;
+            } else if (context->run_active && context->run_failed) {
+                snprintf(message->error, 256, "This queue run has already failed; arm a later run.");
+                message->result = -1;
+            } else {
+                context->armed_action = action;
+                notify(context, DOWNLOAD_NOTICE_ARMED, 0, action, "Power action armed for this queue run only.");
+            }
+        } else if (message->kind == COMMAND_ADD) {
+            disarm(context, "Power action cancelled because new work was submitted.");
+            message->result = create_record(context, message);
+        } else if (message->kind == COMMAND_START) {
+            context->enabled = 1;
+        } else if (message->kind == COMMAND_RESUME) {
+            disarm(context, "Power action cancelled because a download was requeued.");
+            db_record_t record = {0};
+            message->result = copy_for_id(context, message->id, &record, message->error);
+            if (message->result == 0) {
+                if (record.status != DB_FAILED && record.status != DB_PAUSED) {
+                    snprintf(message->error, 256, "Only failed or paused downloads can be resumed.");
+                    message->result = -1;
+                } else {
+                    uint64_t unused;
+                    db_error_t error = {0};
+                    if (db_next_numbers(context->database, &unused, &record.queue_order, &error) != 0) {
+                        snprintf(message->error, 256, "%s", error.message);
+                        message->result = -1;
+                    } else {
+                        record.status = DB_QUEUED;
+                        free(record.error);
+                        record.error = file_string_copy("");
+                        if (record.error == NULL) { snprintf(message->error, 256, "Unable to copy queue state."); message->result = -1; }
+                        else message->result = save_record(context, &record, message->error);
+                    }
+                }
+                db_record_clear(&record);
+            }
+        }
+        if (message != close_request) acknowledge(context, message);
+        dispatch(context);
+        poll_actions(context);
+        check_power(context);
+        if (close_request != NULL && context->active_count == 0 && context->action_starting == 0) {
+            close_request->result = context->fatal[0] != '\0' ? -1 : 0;
+            snprintf(close_request->error, 256, "%s", context->fatal);
+            acknowledge(context, close_request);
+            return;
+        }
+    }
+}
+
+static void release_context(downloader_t *context) {
+    thread_pool_destroy(context->coordinators);
+    thread_pool_destroy(context->scheduler);
+    thread_pool_destroy(context->action_workers);
+    while (context->action_requests != NULL) {
+        action_job_t *job = context->action_requests;
+        context->action_requests = job->next;
+        free_action(job);
+    }
+    while (context->notices_head != NULL) {
+        notice_node_t *node = context->notices_head;
+        context->notices_head = node->next;
+        free(node);
+    }
+    settings_clear(&context->settings);
+    free(context->settings_path);
+    free(context->directory_override);
+    db_close(context->database);
+    thread_sync_destroy(context->messages);
+    free(context->data_directory);
+    free(context->downloads_directory);
+    free(context);
+}
+
+int downloader_open_with_services(const downloader_config_t *config, const downloader_services_t *services,
+                                  downloader_t **output, downloader_error_t *error) {
+    if (output == NULL) return fail(error, "A context output is required.");
+    *output = NULL;
+    if (context_open) return fail(error, "Only one downloader context may be open in this process.");
+    if (config != NULL && (config->checkpoint_size < 0 || config->checkpoint_size > DOWNLOAD_CHECKPOINT_SIZE))
+        return fail(error, "Checkpoint size must be between 1 byte and 4 MiB, or 0 for the default.");
+    downloader_t *context = calloc(1, sizeof(downloader_t));
+    if (context == NULL) return fail(error, "Unable to allocate downloader.");
+    file_error_t file_error = {0};
+    char *default_data = NULL, *default_downloads = NULL;
+    if (file_default_directories(&default_data, &default_downloads, &file_error) != 0) {
+        free(context);
+        return fail(error, file_error.message);
+    }
+    free(default_downloads);
+    context->data_directory = file_absolute(config != NULL && config->data_directory != NULL ? config->data_directory : default_data);
+    free(default_data);
+    context->checkpoint_size = config != NULL && config->checkpoint_size != 0 ? config->checkpoint_size : DOWNLOAD_CHECKPOINT_SIZE;
+    if (services != NULL) context->services = *services;
+    db_error_t db_error = {0};
+    int result = context->data_directory != NULL ? 0 : fail(error, "Unable to resolve downloader paths.");
+    if (result == 0 && db_open(context->data_directory, &context->database, &db_error) != 0) result = fail(error, db_error.message);
+    // The history lock also protects settings; another Blitz cannot race a save.
+    settings_error_t settings_error = {0};
+    if (result == 0) {
+        context->settings_path = file_join(context->data_directory, "settings.ini");
+        context->directory_override = config != NULL && config->downloads_directory != NULL ?
+            file_absolute(config->downloads_directory) : file_string_copy("");
+        if (context->settings_path == NULL || context->directory_override == NULL) result = fail(error, "Unable to allocate settings paths.");
+        else if (settings_load(context->settings_path, &context->settings, &settings_error) != 0) result = fail(error, settings_error.message);
+    }
+    if (result == 0) {
+        context->downloads_directory = file_string_copy(context->directory_override[0] != 0 ?
+            context->directory_override : context->settings.download_directory);
+        if (context->downloads_directory == NULL) result = fail(error, "Unable to allocate download directory.");
+        else if (file_check_directory(context->downloads_directory, &file_error) != 0) result = fail(error, file_error.message);
+    }
+    // Initialization owns the database until ownership passes to the scheduler.
+    for (size_t i = 0; result == 0 && i < db_count(context->database); i++) {
+        const db_record_t *saved = db_at(context->database, i);
+        if (saved->status == DB_ONGOING) {
+            db_record_t interrupted = {0};
+            if (db_record_copy(&interrupted, saved) != 0) { result = fail(error, "Unable to recover interrupted job."); break; }
+            interrupted.status = DB_FAILED;
+            free(interrupted.error);
+            interrupted.error = file_string_copy("Interrupted before the previous session closed. Retry to recover saved pieces.");
+            interrupted.updated_at = now_seconds();
+            if (interrupted.error == NULL || db_update(context->database, &interrupted, &db_error) != 0) result = fail(error, db_error.message);
+            db_record_clear(&interrupted);
+        }
+    }
+    if (result != 0) { release_context(context); return -1; }
+    net_error_t net_error = {0};
+    if (net_init(&net_error) != 0) { release_context(context); return fail(error, net_error.message); }
+    context->messages = thread_sync_create();
+    context->coordinators = thread_pool_create(DOWNLOAD_ACTIVE_LIMIT);
+    context->scheduler = thread_pool_create(1);
+    context->action_workers = thread_pool_create(1);
+    if (context->action_workers == NULL || context->messages == NULL || context->coordinators == NULL || context->scheduler == NULL ||
+        thread_pool_submit(context->scheduler, scheduler_loop, context) != 0) {
+        release_context(context);
+        net_cleanup();
+        return fail(error, "Unable to create downloader scheduler.");
+    }
+    *output = context;
+    context_open = 1;
+    return 0;
+}
+
+int downloader_open(const downloader_config_t *config, downloader_t **output, downloader_error_t *error) {
+    return downloader_open_with_services(config, NULL, output, error);
+}
+
+int downloader_get_settings(downloader_t *context, settings_t *settings,
+                            char **override, downloader_error_t *error) {
+    if (context == NULL || settings == NULL || override == NULL) return fail(error, "Settings outputs and a context are required.");
+    message_t message = {0};
+    message.kind = COMMAND_GET_SETTINGS;
+    message.settings = settings;
+    if (send_message(context, &message) != 0) return fail(error, message.error);
+    *override = message.override;
+    return 0;
+}
+
+int downloader_update_settings(downloader_t *context, const settings_t *settings, downloader_error_t *error) {
+    if (context == NULL || settings == NULL) return fail(error, "Settings and a context are required.");
+    message_t message = {0};
+    message.kind = COMMAND_SET_SETTINGS;
+    message.new_settings = settings;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+static int simple_command(downloader_t *context, message_kind_t kind, downloader_error_t *error) {
+    if (context == NULL) return fail(error, "A context is required.");
+    message_t message = {0};
+    message.kind = kind;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+int downloader_arm_power(downloader_t *context, downloader_error_t *error) {
+    return simple_command(context, COMMAND_ARM, error);
+}
+
+int downloader_cancel_power(downloader_t *context, downloader_error_t *error) {
+    return simple_command(context, COMMAND_DISARM, error);
+}
+
+int downloader_next_notice(downloader_t *context, downloader_notice_t *notice, downloader_error_t *error) {
+    if (context == NULL || notice == NULL) return fail(error, "A context and notice output are required.");
+    message_t message = {0};
+    message.kind = COMMAND_NOTICE;
+    message.notice = notice;
+    int result = send_message(context, &message);
+    return result >= 0 ? result : fail(error, message.error);
+}
+
+int start_download(downloader_t *context, const char *url, uint64_t *out_id, downloader_error_t *error) {
+    if (context == NULL || url == NULL || out_id == NULL) return fail(error, "A context, URL, and ID output are required.");
+    message_t message = {0};
+    message.kind = COMMAND_ADD;
+    message.url = url;
+    if (send_message(context, &message) != 0) return fail(error, message.error);
+    *out_id = message.id;
+    return 0;
+}
+
+int resume_download(downloader_t *context, uint64_t id, downloader_error_t *error) {
+    if (context == NULL) return fail(error, "A context is required.");
+    message_t message = {0};
+    message.kind = COMMAND_RESUME;
+    message.id = id;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+int downloader_start_queue(downloader_t *context, downloader_error_t *error) {
+    if (context == NULL) return fail(error, "A context is required.");
+    message_t message = {0};
+    message.kind = COMMAND_START;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+int downloader_history(downloader_t *context, downloader_snapshot_t *snapshot_output, downloader_error_t *error) {
+    if (context == NULL || snapshot_output == NULL) return fail(error, "A context and history output are required.");
+    message_t message = {0};
+    message.kind = COMMAND_HISTORY;
+    message.snapshot = snapshot_output;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+void downloader_snapshot_clear(downloader_snapshot_t *snapshot_output) {
+    if (snapshot_output == NULL) return;
+    for (size_t i = 0; i < snapshot_output->count; i++) db_record_clear(&snapshot_output->records[i]);
+    free(snapshot_output->records);
+    memset(snapshot_output, 0, sizeof(*snapshot_output));
+}
+
+int downloader_close(downloader_t *context, downloader_error_t *error) {
+    if (context == NULL) return 0;
+    message_t message = {0};
+    message.kind = COMMAND_CLOSE;
+    int result = send_message(context, &message);
+    release_context(context);
+    net_cleanup();
+    context_open = 0;
+    return result == 0 ? 0 : fail(error, message.error);
+}
