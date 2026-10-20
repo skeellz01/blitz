@@ -208,25 +208,25 @@ def test_ui(executable, root, state, base):
         terminal.wait("QUEUE RUNNING")
         terminal.snapshot("wide-active")
         terminal.send("a")
-        terminal.wait("Arm Shut down")
+        terminal.wait("Enable Shut down")
         terminal.send(b"\t\r")
         terminal.wait("This queue run has already failed")
         terminal.send(b"\x1b")
         state.gate("/gated/dashboard.zip").set()
-        # The earlier /error/ job fails and disarms this run. A new
-        # successful run is armed below so failure behavior is tested too.
+        # The earlier /error/ job fails and disables this run. A new
+        # successful run is enabled below so failure behavior is tested too.
         terminal.wait("1 files", timeout=12)
         terminal.send("n" + base + "/gated/power.zip\r")
         terminal.wait("Download added")
         terminal.send("a\t\r")
-        terminal.wait("ARMED FOR THIS RUN")
+        terminal.wait("ENABLED FOR THIS RUN")
         state.gate("/gated/power.zip").set()
         terminal.wait("in 60s", timeout=12)
         terminal.send("nhttps://example.invalid/typed-url")
         terminal.wait("NEW DOWNLOAD")
         terminal.snapshot("countdown-over-dialog")
         terminal.send(b"\x1b[19~")  # F8 cancels while a reader is focused.
-        terminal.wait("Power action cancelled")
+        terminal.wait("On-complete action disabled")
         assert "typed-url" in terminal.display
         terminal.send(b"\x1b")
         assert not (root / "data" / "actions.log").exists()
@@ -249,6 +249,46 @@ def test_ui(executable, root, state, base):
     except BaseException:
         print(terminal.display, flush=True)
         raise
+    finally:
+        terminal.close()
+
+
+def test_clear_completed(executable, root, state, base):
+    terminal = Terminal(executable, root, cols=80, rows=24)
+    try:
+        assert "c Clear" in terminal.display and "q Quit" in terminal.display
+        # The c in a pasted filename belongs to the URL field, not the dashboard.
+        terminal.send("n" + base + "/normal/completed.zip\r")
+        terminal.wait("Download added")
+        terminal.send("s")
+        terminal.wait("1 files", timeout=12)
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            completed = next(csv.DictReader(source))
+        saved_file = Path(completed["destination"])
+        original = saved_file.read_bytes()
+        terminal.send("n" + base + "/gated/active.zip\r")
+        terminal.wait("Download added")
+        terminal.send("c")
+        terminal.wait("Cleared 1 completed entries")
+        terminal.send("\r")
+        terminal.wait("DOWNLOAD DETAILS")
+        assert "active.zip" in terminal.display
+        terminal.send(b"\x1b")
+        terminal.send("q\t\r")
+        state.gate("/gated/active.zip").set()
+        terminal.finish()
+        assert saved_file.read_bytes() == original
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            rows = list(csv.DictReader(source))
+        assert rows[0]["status"] == "cleared" and rows[1]["status"] == "paused"
+    finally:
+        terminal.close()
+    # A fresh interface must not bring back the completed row.
+    terminal = Terminal(executable, root, cols=80, rows=24)
+    try:
+        assert "completed.zip" not in terminal.display and "active.zip" in terminal.display
+        terminal.send("q")
+        terminal.finish()
     finally:
         terminal.close()
 
@@ -336,6 +376,8 @@ def main():
         test_launch_modes(executable, Path(temporary) / "launch")
         with fixture() as (state, base):
             test_ui(executable, Path(temporary), state, base)
+        with fixture() as (state, base):
+            test_clear_completed(executable, Path(temporary) / "clear-completed", state, base)
         if len(sys.argv) > 2:
             with fixture() as (state, base):
                 test_recovery_ui(executable, os.path.abspath(sys.argv[2]), Path(temporary) / "recovery", state, base)

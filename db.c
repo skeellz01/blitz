@@ -33,8 +33,8 @@ static int fail(db_error_t *error, const char *message) {
 }
 
 const char* db_status_name(db_status_t status) {
-    static const char *names[] = {"queued", "ongoing", "paused", "completed", "failed", "needs_attention", "canceled"};
-    return status >= DB_QUEUED && status <= DB_CANCELED ? names[status] : "invalid";
+    static const char *names[] = {"queued", "ongoing", "paused", "completed", "failed", "needs_attention", "canceled", "cleared"};
+    return status >= DB_QUEUED && status <= DB_CLEARED ? names[status] : "invalid";
 }
 
 const char* db_issue_name(db_issue_t issue) {
@@ -81,7 +81,7 @@ static int valid_record(const db_record_t *record) {
            record->url != NULL && *record->url != '\0' && record->effective_url != NULL &&
            record->destination != NULL && *record->destination != '\0' &&
            record->etag != NULL && record->error != NULL &&
-           record->status >= DB_QUEUED && record->status <= DB_CANCELED &&
+           record->status >= DB_QUEUED && record->status <= DB_CLEARED &&
            record->issue >= DB_ISSUE_NONE && record->issue <= DB_ISSUE_CHECKSUM_MISMATCH &&
            record->recovery >= DB_RECOVERY_NONE && record->recovery <= DB_RECOVERY_RESTART &&
            record->candidate_size >= -1 && (record->candidate_ranges == 0 || record->candidate_ranges == 1) &&
@@ -246,7 +246,7 @@ static int decode_record(char **fields, size_t count, db_record_t *record) {
         signed_number(fields[15], &record->updated_at) != 0) return -1;
     record->worker_count = (unsigned) workers;
     int found = 0;
-    for (int status = DB_QUEUED; status <= DB_CANCELED; status++) {
+    for (int status = DB_QUEUED; status <= DB_CLEARED; status++) {
         if (strcmp(fields[6], db_status_name((db_status_t) status)) == 0) {
             record->status = (db_status_t) status;
             found = 1;
@@ -382,6 +382,29 @@ int db_get(const db_t *database, uint64_t id, const db_record_t **record, db_err
         if (database->records[i].id == id) { *record = &database->records[i]; return 0; }
     }
     return 1;
+}
+
+int db_clear_completed(db_t *database, size_t *cleared, db_error_t *error) {
+    if (cleared != NULL) *cleared = 0;
+    if (database == NULL) return fail(error, "A database is required.");
+    size_t count = 0;
+    for (size_t i = 0; i < database->count; i++)
+        if (database->records[i].status == DB_COMPLETED) count++;
+    if (count == 0) return 0;
+    db_status_t *previous = malloc(database->count * sizeof(*previous));
+    if (previous == NULL) return fail(error, "Unable to copy queue state.");
+    for (size_t i = 0; i < database->count; i++) {
+        previous[i] = database->records[i].status;
+        if (previous[i] == DB_COMPLETED) database->records[i].status = DB_CLEARED;
+    }
+    // Keep the old in-memory state if the atomic history replacement fails.
+    // No download files or parts are removed by this list operation.
+    int result = save(database, error);
+    if (result != 0)
+        for (size_t i = 0; i < database->count; i++) database->records[i].status = previous[i];
+    else if (cleared != NULL) *cleared = count;
+    free(previous);
+    return result;
 }
 
 int db_next_numbers(const db_t *database, uint64_t *id, uint64_t *order, db_error_t *error) {

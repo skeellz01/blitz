@@ -84,15 +84,18 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 | n | Add a URL |
 | s | Start the queue |
 | r | Retry/resume the selected paused or failed job |
+| c | Clear completed entries from the queue list; keep downloaded files |
 | , | Edit settings |
-| a | Confirm arming the saved Shutdown/Restart action |
-| F8 | Cancel/disarm power actions, including inside dialogs |
+| a | Enable on-complete action for this queue run |
+| F8 | Disable on-complete actions, including inside dialogs |
 | ? | Show help |
 | q | Quit, confirming checkpointed exit when downloads are active |
 
 Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. Every launch still starts with the queue stopped.
 
-The All, Active, Waiting, Completed, and Failed filters preserve selection by job ID. Waiting includes queued and paused jobs in FIFO order. Live bytes include in-flight writes and may exceed saved checkpoint bytes; only durable checkpoints are used for recovery. Speed uses newly received bytes over a rolling three-second window, excluding recovered bytes. Unknown sizes show no percentage/ETA. Checking, downloading, assembling, and publishing are distinct phases; a completed status requires durable publication. Power countdowns remain visible above dialogs.
+Press `c` on the dashboard (or enter `c` at the console menu) to clear completed entries across all filters. Queued, active, paused, failed, and canceled downloads stay in the list. Downloaded files remain on disk, and cleared entries stay hidden after reopening. Retained `cleared` records reserve their job IDs so future downloads cannot reuse old checkpoint folders. Clearing also disables any on-complete action. The shortcut does not run while typing in a dialog; Ctrl-C still quits.
+
+The All, Active, Waiting, Completed, and Failed filters preserve selection by job ID. Waiting includes queued and paused jobs in FIFO order. Live bytes include in-flight writes and may exceed saved checkpoint bytes; only durable checkpoints are used for recovery. Speed uses newly received bytes over a rolling three-second window, excluding recovered bytes. Unknown sizes show no percentage/ETA. Checking, downloading, assembling, and publishing are distinct phases; a completed status requires durable publication. On-complete countdowns remain visible above dialogs.
 
 Optional POSIX terminal integration tests require `pyte` (`python3 -m pip install pyte`) and can be enabled with `-DBLITZ_TUI_TERMINAL_TESTS=ON`. They run the actual Notcurses renderer in a PTY at wide/compact sizes, resize forms, exercise Unicode input and mouse events, and use **fake OS actions only**. To save rendered text snapshots, set `BLITZ_TUI_SNAPSHOTS=/absolute/output/path`; installing Pillow additionally enables PNG snapshots. The normal test suite does not require either Python package.
 
@@ -105,9 +108,9 @@ Run the built `blitz` executable and choose:
 3. **Retry/resume by ID**: put a failed or paused job at the queue's tail, keeping its ID.
 4. **Start queue**: allow up to three queued/paused jobs to run. Additional jobs wait in FIFO order.
 5. **Exit**: if jobs are active, confirm whether to pause and exit or return to the menu.
-6. **Settings**: view/change the default download directory, reset it to the platform default, or choose a completion action.
-7. **Arm power action for this queue run**: explicitly authorize the saved Shutdown/Restart preference for this run.
-8. **Cancel/disarm power action**: cancel an arm or countdown. You can also enter `:cancel` at any input prompt.
+6. **Settings**: view/change the default download directory, reset it to the platform default, or choose an on-complete action.
+7. **Enable on-complete action for this queue run**: explicitly authorize the saved Shutdown/Restart preference for this run.
+8. **Disable on-complete action**: disable the action and cancel its countdown. You can also enter `:cancel` at any input prompt.
 
 The queue always starts stopped, including after reopening Blitz. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; the console prints notices without repainting the download list.
 
@@ -146,7 +149,7 @@ Press `r` on an affected TUI download, or choose **Retry/resume by ID** in the c
 - **Cancel download:** retain history and parts but remove the job from automatic scheduling. Press `r` later to revisit its recovery choices.
 - **Keep for later / Esc:** defer the decision. This is the default TUI action.
 
-The TUI’s **Attention** filter includes pending recoveries and retained cancellations. Notices do not interrupt another text-entry dialog, and F8 still cancels power actions everywhere. Source changes during a transfer follow the same recovery flow after active workers settle. Every issue disarms the current queue run’s power action.
+The TUI’s **Attention** filter includes pending recoveries and retained cancellations. Notices do not interrupt another text-entry dialog, and F8 still cancels on-complete actions everywhere. Source changes during a transfer follow the same recovery flow after active workers settle. Every issue disables the current queue run’s on-complete action.
 
 ### Checksums and history upgrades
 
@@ -154,24 +157,24 @@ Each completed checkpoint has a synced SHA-256 sidecar bound to its byte range a
 
 Blitz requests and accepts SHA-256 from the HTTP **Repr-Digest** field, including full-response trailers. This describes the whole representation. A range response’s **Content-Digest** is not treated as a whole-file checksum. Weak ETags and unsupported hash algorithms do not provide whole-file proof; malformed or conflicting SHA-256 fields produce a metadata error. There is no manual checksum field.
 
-Before publication, Blitz hashes the ready file and checks any expected server digest. A mismatch becomes **Needs attention** and prevents publication, completion actions, and power countdowns. Without an expected server digest, the calculated SHA-256 is recorded but is not presented as independent verification of the original file. ETags remain HTTP version identifiers; they are not assumed to be cryptographic hashes.
+Before publication, Blitz hashes the ready file and checks any expected server digest. A mismatch becomes **Needs attention** and prevents publication, on-complete actions, and on-complete countdowns. Without an expected server digest, the calculated SHA-256 is recorded but is not presented as independent verification of the original file. ETags remain HTTP version identifiers; they are not assumed to be cryptographic hashes.
 
 CSV history now uses schema version 2. Version-1 histories are fully validated, backed up as `downloads.csv.v1.bak`, then atomically upgraded. Invalid histories are preserved. Existing pieces without historical sidecars must first match guarded remote ranges before Blitz creates sidecars; hashing the current local data alone would not detect earlier corruption. This one-time verification can transfer the retained bytes again. Legacy ready files without a historical checksum are revalidated through the normal recovery path.
 
 Assembly uses a bounded buffer and retains a complete ready file until final publication and the `completed` CSV update succeed. This also lets a retry recover after a crash between publication and the final history update.
 
 
-## Settings and completion actions
+## Settings and on-complete actions
 
 Settings are global preferences stored beside history, protected by the same session lock. Missing settings use the platform Downloads directory and **Do nothing**. The versioned UTF-8 INI file quotes directory values and escapes backslashes, quotes, newlines, carriage returns, and tabs. Unsupported or malformed settings stop startup with an error and are preserved. Settings saves use a synced atomic replacement; failed validation or saving leaves the previous preferences active.
 
 The effective directory is the explicit `--downloads-dir` override, then the saved directory, then the platform default. Settings displays any active override. A custom directory must be absolute; Blitz creates it and checks that it can write there before saving. Changes apply to newly added jobs. Existing jobs keep their saved folder through redirects, retries, resuming, and filename collisions.
 
-The completion action is **Do nothing**, **Open file**, **Shut down**, or **Restart**. Action changes affect future completion events, including currently running jobs. Open file runs once after the final file is published and its completed history record is saved, using the final numbered path. Failed or paused jobs and historical completed records do not open files. Action errors appear separately in the console; they do not change a completed download into a failed download.
+The on-complete action is **Do nothing**, **Open file**, **Shut down**, or **Restart**. Action changes affect future completion events, including currently running jobs. Open file runs once after the final file is published and its completed history record is saved, using the final numbered path. Failed or paused jobs and historical completed records do not open files. Action errors appear separately in the console; they do not change a completed download into a failed download.
 
-Saving a power preference **does not arm it**. Add work, select **Arm power action for this queue run**, and start the queue. You can also arm while jobs are active. Empty queues cannot be armed. A queue run lasts from its first dispatch until all active and eligible waiting jobs have drained. A 60-second countdown starts only if at least one job completed and every job attempted during that run succeeded. Historical failures do not prevent a later successful run.
+Saving an on-complete preference **does not enable it**. Add work, select **Enable on-complete action for this queue run**, and start the queue. You can also enable the action while jobs are active. You cannot enable an on-complete action for an empty queue. A queue run lasts from its first dispatch until all active and eligible waiting jobs have drained. A 60-second countdown starts only if at least one job completed and every job attempted during that run succeeded. Historical failures do not prevent a later successful run.
 
-Countdown notices update even while console input is idle. Use **Cancel/disarm** or type `:cancel` and press Enter, including at a nested settings prompt. New downloads/retries, settings updates, failures, storage errors, and closing Blitz disarm the action and cancel a pending countdown. Jobs added during a running period join that period, but require renewed explicit arming. Every launch starts disarmed. At expiry Blitz rechecks the queue, stops dispatch, consumes the arm, and issues one request. A queued request remains cancellable until the action worker claims it for the OS. OS rejection is reported without automatic retry. After issuance, the OS controls the request.
+Countdown notices update even while console input is idle. Use **Disable on-complete action** or type `:cancel` and press Enter, including at a nested settings prompt. New downloads/retries, settings updates, failures, storage errors, and closing Blitz disable the action and cancel a pending countdown. Jobs added during a running period join that period, but require renewed explicit enabling. Every launch starts disabled. At expiry Blitz rechecks the queue, stops dispatch, uses the approval, and issues one request. A queued request remains cancellable until the action worker claims it for the OS. OS rejection is reported without automatic retry. After issuance, the OS controls the request.
 
 Native integrations use argument arrays, without shell interpolation, `sudo`, or forced application closure:
 
@@ -181,7 +184,7 @@ Native integrations use argument arrays, without shell interpolation, `sudo`, or
 
 Launch and permission handling run on a separate action worker. Launcher exit statuses are monitored without blocking downloads or menu input. Closing Blitz does not wait for opened applications to close and suppresses actions that have not started.
 
-The settings suite covers defaults, escaped/Unicode paths, corruption, failed atomic saves, fake action execution, and monotonic timed waits. Downloader scenarios cover CLI precedence, saved-folder retention, durable completion ordering, action errors, queue-run success/failure, explicit arming, cancellation, pause/reopen, and idle expiry using an injected clock. A separate `blitz_console_tests` executable always uses fake OS calls and a controllable clock to test idle console notices and cancellation. All automated action tests use fakes; they never open files or perform real power operations. Windows and Linux native backends still require validation on those platforms.
+The settings suite covers defaults, escaped/Unicode paths, corruption, failed atomic saves, fake action execution, and monotonic timed waits. Downloader scenarios cover CLI precedence, saved-folder retention, durable completion ordering, action errors, queue-run success/failure, explicit enabling, cancellation, pause/reopen, and idle expiry using an injected clock. A separate `blitz_console_tests` executable always uses fake OS calls and a controllable clock to test idle console notices and cancellation. All automated action tests use fakes; they never open files or perform real power operations. Windows and Linux native backends still require validation on those platforms.
 
 
 

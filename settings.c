@@ -68,7 +68,7 @@ static int valid_values(const settings_t *settings, settings_error_t *error) {
         !valid_utf8((const unsigned char *) settings->download_directory))
         return fail(error, "The download directory must be an absolute UTF-8 path.");
     if (settings->completion_action < SETTINGS_ACTION_NONE || settings->completion_action > SETTINGS_ACTION_RESTART)
-        return fail(error, "Unknown completion action.");
+        return fail(error, "Unknown on-complete action.");
     return 0;
 }
 

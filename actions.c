@@ -108,7 +108,7 @@ actions_request_t* actions_start(action_t action, const char *path,
     if (action < ACTION_OPEN_FILE || action > ACTION_RESTART ||
         (action == ACTION_OPEN_FILE && !file_is_absolute(path)) ||
         (executor != NULL && executor->execute == NULL)) {
-        fail(error, "Invalid completion action or file path.");
+        fail(error, "Invalid on-complete action or file path.");
         return NULL;
     }
     actions_request_t *request = calloc(1, sizeof(*request));

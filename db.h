@@ -9,7 +9,8 @@
 #include <stdint.h>
 
 typedef enum {
-    DB_QUEUED, DB_ONGOING, DB_PAUSED, DB_COMPLETED, DB_FAILED, DB_NEEDS_ATTENTION, DB_CANCELED
+    DB_QUEUED, DB_ONGOING, DB_PAUSED, DB_COMPLETED, DB_FAILED, DB_NEEDS_ATTENTION, DB_CANCELED,
+    DB_CLEARED
 } db_status_t;
 
 typedef enum {
@@ -63,6 +64,9 @@ const db_record_t* db_at(const db_t *database, size_t index);
 int db_get(const db_t *database, uint64_t id, const db_record_t **record, db_error_t *error);
 int db_insert(db_t *database, const db_record_t *record, db_error_t *error);
 int db_update(db_t *database, const db_record_t *record, db_error_t *error);
+// Hide completed entries in one durable update. Retain IDs and checkpoint metadata
+// so later jobs cannot accidentally inherit an old job's files.
+int db_clear_completed(db_t *database, size_t *cleared, db_error_t *error);
 int db_next_numbers(const db_t *database, uint64_t *id, uint64_t *order, db_error_t *error);
 // destination must be empty (initialize to {0}, or clear it first).
 int db_record_copy(db_record_t *destination, const db_record_t *source);

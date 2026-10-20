@@ -40,13 +40,13 @@ static int menu_events(void *argument) {
         else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED && notice.id != 0)
             printf("\n[Blitz] Download #%" PRIu64 " action failed: %s\n", notice.id, notice.message);
         else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED)
-            printf("\n[Blitz] Power action failed: %s\n", notice.message);
+            printf("\n[Blitz] On-complete action failed: %s\n", notice.message);
         else printf("\n[Blitz] %s\n", notice.message);
         if (notice.kind == DOWNLOAD_NOTICE_COUNTDOWN) events->displayed_seconds = 60;
         printed = 1;
     }
     uint64_t now = actions_monotonic_ms();
-    // A late opener result may arrive during another run's power countdown.
+    // A late opener result may arrive during another run's on-complete countdown.
     // Read current scheduler state rather than clearing a timer from old notices.
     if (printed || (events->countdown && now >= events->next_clock)) {
         events->next_clock = now + 1000;
@@ -56,7 +56,7 @@ static int menu_events(void *argument) {
             events->countdown = seconds >= 0;
             if (seconds >= 0 && seconds != events->displayed_seconds) {
                 printf("\n[Blitz] %s in %" PRId64 " seconds. Type :cancel to cancel.\n",
-                       settings_action_name(state.armed_action), seconds);
+                       settings_action_name(state.enabled_action), seconds);
                 events->displayed_seconds = seconds;
                 printed = 1;
             }
@@ -71,8 +71,8 @@ static int read_line(const char *prompt, char **line) {
         int result = console_read_line(prompt, line, menu_events, &console_events);
         if (result <= 0 || strcmp(*line, ":cancel") != 0) return result;
         downloader_error_t error = {0};
-        if (downloader_cancel_power(console_events.context, &error) != 0) fprintf(stderr, "%s\n", error.message);
-        else puts("Power action disarmed.");
+        if (downloader_disable_on_complete_action(console_events.context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        else puts("On-complete action disabled.");
         free(*line);
         *line = NULL;
     }
@@ -87,11 +87,11 @@ static int settings_menu(downloader_t *context) {
         fprintf(stderr, "%s\n", error.message);
         return 1;
     }
-    printf("\nSaved download directory: %s\nCompletion action: %s\n", settings.download_directory,
+    printf("\nSaved download directory: %s\nOn-complete action: %s\n", settings.download_directory,
            settings_action_name(settings.completion_action));
     if (*override != 0) printf("Active session --downloads-dir override: %s\n", override);
-    puts("Power preferences require explicit arming for each queue run.");
-    puts("1. Change directory\n2. Reset directory to platform default\n3. Change completion action\n4. Back");
+    puts("On-complete preferences require explicit enabling for each queue run.");
+    puts("1. Change directory\n2. Reset directory to platform default\n3. Change on-complete action\n4. Back");
     char *choice = NULL;
     int read = read_line("Settings choice: ", &choice);
     int changed = 0;
@@ -107,7 +107,7 @@ static int settings_menu(downloader_t *context) {
     } else if (read > 0 && strcmp(choice, "3") == 0) {
         puts("0. Do nothing\n1. Open file\n2. Shut down\n3. Restart");
         char *action = NULL;
-        read = read_line("Completion action: ", &action);
+        read = read_line("On-complete action: ", &action);
         if (read > 0 && strlen(action) == 1 && action[0] >= '0' && action[0] <= '3') {
             settings.completion_action = (completion_action_t) (action[0] - '0');
             changed = 1;
@@ -116,7 +116,7 @@ static int settings_menu(downloader_t *context) {
     }
     if (changed) {
         if (downloader_update_settings(context, &settings, &error) != 0) fprintf(stderr, "%s\n", error.message);
-        else puts("Settings saved. Directory changes apply to new jobs; power actions remain disarmed.");
+        else puts("Settings saved. Directory changes apply to new jobs; on-complete actions remain disabled.");
     }
     settings_clear(&settings);
     free(override);
@@ -223,7 +223,7 @@ int main(int argc, char **argv) {
     downloader_error_t error = {0};
     downloader_t *context = NULL;
 #ifdef BLITZ_CONSOLE_TESTING
-    // This separate test executable always uses fakes, including for power actions.
+    // This separate test executable always uses fakes, including for on-complete actions.
     if (config.data_directory == NULL) return EXIT_FAILURE;
     downloader_services_t services = console_test_services(config.data_directory);
     int opened = downloader_open_with_services(&config, &services, &context, &error);
@@ -243,7 +243,8 @@ int main(int argc, char **argv) {
         if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires interactive stdin/stdout and a usable TERM.");
         if (result != -2 || interface == 1) {
             if (result != 0) fprintf(stderr, "%s\n", error.message);
-            puts("Finishing current requests and saving checkpoints...");
+            // Start at column zero after Notcurses restores the saved cursor.
+            puts("\nFinishing current requests and saving checkpoints...");
             int closed = downloader_close(context, &error);
             if (closed != 0) fprintf(stderr, "%s\n", error.message);
             return result == 0 && closed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -269,7 +270,7 @@ int main(int argc, char **argv) {
             break;
         }
         printf("\nActive: %zu/3 | Queue: %s\n", history.active, history.queue_running ? "running" : "stopped");
-        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Arm power action for this queue run\n8. Cancel/disarm power action");
+        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\nc. Clear completed entries (keep files)");
         char *choice = NULL;
         int read = read_line("Choice: ", &choice);
         if (read <= 0) {
@@ -330,12 +331,16 @@ int main(int argc, char **argv) {
             break;
         } else if (strcmp(choice, "6") == 0) read = settings_menu(context);
         else if (strcmp(choice, "7") == 0) {
-            if (downloader_arm_power(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
-            else puts("Power action armed. A successful run starts a cancellable 60-second countdown.");
+            if (downloader_enable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else puts("On-complete action enabled. A successful run starts a cancellable 60-second countdown.");
         } else if (strcmp(choice, "8") == 0) {
-            if (downloader_cancel_power(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
-            else puts("Power action disarmed.");
-        } else puts("Choose a menu number from 1 to 8.");
+            if (downloader_disable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else puts("On-complete action disabled.");
+        } else if (strcmp(choice, "c") == 0) {
+            size_t cleared = 0;
+            if (downloader_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            else printf("Cleared %zu completed entries. Files kept. On-complete action disabled.\n", cleared);
+        } else puts("Choose a menu number from 1 to 8, or c to clear the queue list.");
         free(choice);
         downloader_snapshot_clear(&history);
         if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }

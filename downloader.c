@@ -17,7 +17,7 @@
 typedef struct active_job active_job_t;
 typedef enum {
     COMMAND_ADD, COMMAND_RESUME, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
-    COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ARM, COMMAND_DISARM, COMMAND_NOTICE, COMMAND_RESOLVE,
+    COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ENABLE_ACTION, COMMAND_DISABLE_ACTION, COMMAND_NOTICE, COMMAND_RESOLVE, COMMAND_CLEAR,
     EVENT_ACTION_BEGIN, EVENT_ACTION,
     EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_FINISHED
 } message_kind_t;
@@ -33,6 +33,7 @@ typedef struct message {
     char error[256];
     const char *url;
     uint64_t id;
+    size_t cleared;
     active_job_t *job;
     int64_t bytes;
     int outcome;
@@ -61,7 +62,7 @@ struct downloader {
     int actions_stopping; // Protected by messages, including action workers.
     notice_node_t *notices_head;
     notice_node_t *notices_tail;
-    completion_action_t armed_action;
+    completion_action_t enabled_action;
     int run_active;
     int run_failed;
     size_t run_completed;
@@ -113,16 +114,16 @@ static void notify(downloader_t *context, downloader_notice_kind_t kind, uint64_
     context->notices_tail = node;
 }
 
-static void disarm(downloader_t *context, const char *reason) {
+static void disable_on_complete_action(downloader_t *context, const char *reason) {
     thread_sync_lock(context->messages);
     int pending = context->pending_power != NULL;
-    completion_action_t action = context->armed_action;
+    completion_action_t action = context->enabled_action;
     if (pending && action == SETTINGS_ACTION_NONE) action = (completion_action_t) context->pending_power->action;
     context->pending_power = NULL;
     thread_sync_unlock(context->messages);
-    if (context->armed_action != SETTINGS_ACTION_NONE || context->countdown || pending)
-        notify(context, DOWNLOAD_NOTICE_DISARMED, 0, action, reason);
-    context->armed_action = SETTINGS_ACTION_NONE;
+    if (context->enabled_action != SETTINGS_ACTION_NONE || context->countdown || pending)
+        notify(context, DOWNLOAD_NOTICE_DISABLED, 0, action, reason);
+    context->enabled_action = SETTINGS_ACTION_NONE;
     context->countdown = 0;
 }
 
@@ -261,7 +262,7 @@ static void storage_failure(downloader_t *context, const char *message) {
     if (context->fatal[0] == '\0') snprintf(context->fatal, sizeof(context->fatal), "%s", message);
     context->enabled = 0;
     context->run_failed = 1;
-    disarm(context, "Power action disarmed after a storage error.");
+    disable_on_complete_action(context, "On-complete action disabled after a storage error.");
     pause_active(context);
 }
 
@@ -323,7 +324,7 @@ static void queue_action(downloader_t *context, completion_action_t action,
     if (!valid || thread_pool_submit(context->action_workers, start_action, job) != 0) {
         if (action != SETTINGS_ACTION_OPEN_FILE) context->pending_power = NULL;
         if (job != NULL) free_action(job);
-        notify(context, DOWNLOAD_NOTICE_ACTION_FAILED, id, action, "Unable to queue completion action; the download remains completed.");
+        notify(context, DOWNLOAD_NOTICE_ACTION_FAILED, id, action, "Unable to queue on-complete action; the download remains completed.");
         return;
     }
     context->action_starting++;
@@ -339,28 +340,28 @@ static void poll_actions(downloader_t *context) {
         if (!context->closing) notify(context,
             result < 0 ? DOWNLOAD_NOTICE_ACTION_FAILED : DOWNLOAD_NOTICE_ACTION_ACCEPTED,
             job->id, (completion_action_t) job->action,
-            result < 0 ? error.message : "Completion action accepted by the OS launcher.");
+            result < 0 ? error.message : "On-complete action accepted by the OS launcher.");
         *link = job->next;
         free_action(job);
     }
 }
 
 // A queue period includes all work dispatched before it next becomes empty.
-// Settings and new work can disarm a period without changing its download state.
+// Settings and new work can disable its action without changing download state.
 static void check_power(downloader_t *context) {
     if (context->run_active && context->active_count == 0 && !has_waiting(context)) {
         context->run_active = 0;
         if (!context->closing && !context->run_failed && context->run_completed != 0 &&
-            context->armed_action != SETTINGS_ACTION_NONE) {
+            context->enabled_action != SETTINGS_ACTION_NONE) {
             uint64_t now = clock_ms(context);
             context->deadline = now <= UINT64_MAX - 60000 ? now + 60000 : UINT64_MAX;
             context->countdown = 1;
-            notify(context, DOWNLOAD_NOTICE_COUNTDOWN, 0, context->armed_action,
-                   "Queue completed successfully. Power action in 60 seconds. Select 8 or type :cancel to cancel.");
-        } else disarm(context, "Power action disarmed: the queue run did not complete successfully.");
+            notify(context, DOWNLOAD_NOTICE_COUNTDOWN, 0, context->enabled_action,
+                   "Queue completed successfully. On-complete action in 60 seconds. Select 8 or type :cancel to cancel.");
+        } else disable_on_complete_action(context, "On-complete action disabled: the queue run did not complete successfully.");
     }
     if (!context->countdown || clock_ms(context) < context->deadline) return;
-    // Process queued cancellation/new-work commands before consuming the arm.
+    // Process queued cancellation/new-work commands before using the approval.
     thread_sync_lock(context->messages);
     if (context->head != NULL) {
         thread_sync_unlock(context->messages);
@@ -368,12 +369,12 @@ static void check_power(downloader_t *context) {
     }
     if (context->closing || context->fatal[0] != 0 || context->active_count != 0 || has_waiting(context)) {
         thread_sync_unlock(context->messages);
-        disarm(context, "Power action cancelled because the queue changed.");
+        disable_on_complete_action(context, "On-complete action disabled because the queue changed.");
         return;
     }
-    completion_action_t action = context->armed_action;
+    completion_action_t action = context->enabled_action;
     context->countdown = 0;
-    context->armed_action = SETTINGS_ACTION_NONE;
+    context->enabled_action = SETTINGS_ACTION_NONE;
     context->enabled = 0;
     queue_action(context, action, 0, NULL); // Consume before issuing, even on rejection.
     thread_sync_unlock(context->messages);
@@ -894,7 +895,7 @@ static char* reserve_destination(downloader_t *context, const char *url, const c
         if (used < 0) { snprintf(error, 256, "%s", file_error.message); free(path); break; }
         for (size_t i = 0; i < db_count(context->database) && !used; i++) {
             const db_record_t *record = db_at(context->database, i);
-            if (record->id != own_id && strcmp(record->destination, path) == 0) used = 1;
+            if (record->status != DB_CLEARED && record->id != own_id && strcmp(record->destination, path) == 0) used = 1;
         }
         if (!used) { chosen = path; break; }
         free(path);
@@ -948,7 +949,9 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
     copy.records = count <= SIZE_MAX / sizeof(db_record_t) ? calloc(count ? count : 1, sizeof(db_record_t)) : NULL;
     if (copy.records == NULL) { snprintf(error, 256, "Unable to allocate history snapshot."); return -1; }
     for (size_t i = 0; i < count; i++) {
-        if (db_record_copy(&copy.records[i], db_at(context->database, i)) != 0) {
+        const db_record_t *record = db_at(context->database, i);
+        if (record->status == DB_CLEARED) continue;
+        if (db_record_copy(&copy.records[copy.count], record) != 0) {
             downloader_snapshot_clear(&copy);
             snprintf(error, 256, "Unable to copy history snapshot.");
             return -1;
@@ -973,7 +976,7 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
     copy.queue_running = context->enabled;
     copy.pending_actions = context->action_starting;
     for (action_job_t *job = context->action_requests; job != NULL; job = job->next) copy.pending_actions++;
-    copy.armed_action = context->armed_action;
+    copy.enabled_action = context->enabled_action;
     uint64_t now = clock_ms(context);
     copy.countdown_ms = !context->countdown ? -1 : now >= context->deadline ? 0 : (int64_t) (context->deadline - now);
     snprintf(copy.error, sizeof(copy.error), "%s", context->fatal);
@@ -1076,7 +1079,7 @@ static int handle_event(downloader_t *context, message_t *message) {
                 queue_action(context, SETTINGS_ACTION_OPEN_FILE, record.id, record.destination);
         } else {
             context->run_failed = 1;
-            disarm(context, "Power action disarmed after a failed or interrupted download.");
+            disable_on_complete_action(context, "On-complete action disabled after a failed or interrupted download.");
         }
     }
     db_record_clear(&record);
@@ -1136,7 +1139,7 @@ static void dispatch(downloader_t *context) {
             context->active[slot] = NULL;
             context->active_count--;
             context->run_failed = 1;
-            disarm(context, "Power action disarmed after a coordinator failure.");
+            disable_on_complete_action(context, "On-complete action disabled after a coordinator failure.");
             job->record.status = DB_FAILED;
             free(job->record.error);
             job->record.error = file_string_copy("Unable to submit download coordinator.");
@@ -1269,7 +1272,7 @@ static void scheduler_loop(void *argument) {
             thread_sync_lock(context->messages);
             context->actions_stopping = 1;
             thread_sync_unlock(context->messages);
-            disarm(context, "Power action cancelled because Blitz is closing.");
+            disable_on_complete_action(context, "On-complete action disabled because Blitz is closing.");
             context->enabled = 0;
             pause_active(context);
             close_request = message;
@@ -1290,39 +1293,49 @@ static void scheduler_loop(void *argument) {
                 free(node);
                 message->result = 1;
             }
-        } else if (message->kind == COMMAND_DISARM) {
-            disarm(context, "Power action cancelled by the user.");
+        } else if (message->kind == COMMAND_DISABLE_ACTION) {
+            disable_on_complete_action(context, "On-complete action disabled by the user.");
         } else if (context->fatal[0] != '\0') {
             snprintf(message->error, 256, "%s", context->fatal);
             message->result = -1;
         } else if (message->kind == COMMAND_SET_SETTINGS) {
-            disarm(context, "Power action cancelled because settings changed.");
+            disable_on_complete_action(context, "On-complete action disabled because settings changed.");
             message->result = update_settings(context, message->new_settings, message->error);
-        } else if (message->kind == COMMAND_ARM) {
+        } else if (message->kind == COMMAND_ENABLE_ACTION) {
             completion_action_t action = context->settings.completion_action;
             if (action != SETTINGS_ACTION_SHUTDOWN && action != SETTINGS_ACTION_RESTART) {
                 snprintf(message->error, 256, "Select Shut down or Restart in Settings first.");
                 message->result = -1;
             } else if (context->active_count == 0 && !has_waiting(context)) {
-                snprintf(message->error, 256, "Cannot arm an empty queue.");
+                snprintf(message->error, 256, "Cannot enable an on-complete action for an empty queue.");
                 message->result = -1;
             } else if (context->run_active && context->run_failed) {
-                snprintf(message->error, 256, "This queue run has already failed; arm a later run.");
+                snprintf(message->error, 256, "This queue run has already failed; enable the action for a later run.");
                 message->result = -1;
             } else {
-                context->armed_action = action;
-                notify(context, DOWNLOAD_NOTICE_ARMED, 0, action, "Power action armed for this queue run only.");
+                context->enabled_action = action;
+                notify(context, DOWNLOAD_NOTICE_ENABLED, 0, action, "On-complete action enabled for this queue run only.");
             }
         } else if (message->kind == COMMAND_ADD) {
-            disarm(context, "Power action cancelled because new work was submitted.");
+            disable_on_complete_action(context, "On-complete action disabled because new work was submitted.");
             message->result = create_record(context, message);
+        } else if (message->kind == COMMAND_CLEAR) {
+            // Serialize clearing with dispatch/checkpoints, so a live job's row
+            // cannot disappear while its coordinator is still updating it.
+            disable_on_complete_action(context, "On-complete action disabled because the queue was cleared.");
+            db_error_t detail = {0};
+            message->result = db_clear_completed(context->database, &message->cleared, &detail);
+            if (message->result != 0) {
+                snprintf(message->error, 256, "%s", detail.message);
+                storage_failure(context, detail.message);
+            }
         } else if (message->kind == COMMAND_START) {
             context->enabled = 1;
         } else if (message->kind == COMMAND_RESOLVE) {
-            disarm(context, "Power action disarmed because a recovery decision was submitted.");
+            disable_on_complete_action(context, "On-complete action disabled because a recovery decision was submitted.");
             message->result = resolve_issue(context, message->recovery_request, message->error);
         } else if (message->kind == COMMAND_RESUME) {
-            disarm(context, "Power action cancelled because a download was requeued.");
+            disable_on_complete_action(context, "On-complete action disabled because a download was requeued.");
             db_record_t record = {0};
             message->result = copy_for_id(context, message->id, &record, message->error);
             if (message->result == 0) {
@@ -1486,12 +1499,21 @@ static int simple_command(downloader_t *context, message_kind_t kind, downloader
     return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
 }
 
-int downloader_arm_power(downloader_t *context, downloader_error_t *error) {
-    return simple_command(context, COMMAND_ARM, error);
+int downloader_enable_on_complete_action(downloader_t *context, downloader_error_t *error) {
+    return simple_command(context, COMMAND_ENABLE_ACTION, error);
 }
 
-int downloader_cancel_power(downloader_t *context, downloader_error_t *error) {
-    return simple_command(context, COMMAND_DISARM, error);
+int downloader_disable_on_complete_action(downloader_t *context, downloader_error_t *error) {
+    return simple_command(context, COMMAND_DISABLE_ACTION, error);
+}
+
+int downloader_clear_completed(downloader_t *context, size_t *cleared, downloader_error_t *error) {
+    if (cleared != NULL) *cleared = 0;
+    if (context == NULL) return fail(error, "A context is required.");
+    message_t message = {0}; message.kind = COMMAND_CLEAR;
+    if (send_message(context, &message) != 0) return fail(error, message.error);
+    if (cleared != NULL) *cleared = message.cleared;
+    return 0;
 }
 
 int downloader_next_notice(downloader_t *context, downloader_notice_t *notice, downloader_error_t *error) {

@@ -356,15 +356,15 @@ def test_console_actions(executable, root, environment):
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
         try:
-            # Persist shutdown, add work, explicitly arm, then start. Stay idle:
+            # Persist shutdown, add work, explicitly enable, then start. Stay idle:
             # the countdown must appear without another newline on stdin.
             send(f"6\n3\n2\n1\n{base}/normal/ui-power.bin\n7\n4\n")
-            wait_for(lambda: b"Power action in 60 seconds" in output, "idle countdown notice")
+            wait_for(lambda: b"On-complete action in 60 seconds" in output, "idle countdown notice")
             assert not (data / "actions.log").exists()
             clock(2000)
             wait_for(lambda: b"59 seconds" in output, "idle countdown repaint")
             send(":cancel\n")
-            wait_for(lambda: b"cancelled by the user" in output, "idle countdown cancellation")
+            wait_for(lambda: b"disabled by the user" in output, "idle countdown cancellation")
             clock(100000)
             time.sleep(0.25)
             assert not (data / "actions.log").exists()
@@ -372,9 +372,9 @@ def test_console_actions(executable, root, environment):
             send(f"1\n{base}/gated/ui-second.bin\n7\n")
             wait_for(lambda: state.held["/gated/ui-second.bin"] == 10, "second console job")
             state.gate("/gated/ui-second.bin").set()
-            wait_for(lambda: output.count(b"Power action in 60 seconds") == 2, "second countdown")
+            wait_for(lambda: output.count(b"On-complete action in 60 seconds") == 2, "second countdown")
             send("6\n1\n:cancel\n")
-            wait_for(lambda: output.count(b"cancelled by the user") == 2, "nested prompt cancellation")
+            wait_for(lambda: output.count(b"disabled by the user") == 2, "nested prompt cancellation")
             send(str(root / "new-output") + "\n")
             wait_for(lambda: b"new jobs" in output, "saved directory setting")
             assert str(downloads).encode() in output and b"Active session --downloads-dir override" in output
@@ -385,7 +385,7 @@ def test_console_actions(executable, root, environment):
             send(f"1\n{base}/gated/ui-third.bin\n7\n")
             wait_for(lambda: state.held["/gated/ui-third.bin"] == 10, "third console job")
             state.gate("/gated/ui-third.bin").set()
-            wait_for(lambda: output.count(b"Power action in 60 seconds") == 3, "third countdown")
+            wait_for(lambda: output.count(b"On-complete action in 60 seconds") == 3, "third countdown")
             clock(260000)
             wait_for(lambda: (data / "actions.log").exists(), "fake power expiry while console idle")
             wait_for(lambda: b"accepted by the OS launcher" in output, "idle action result notice")
@@ -460,7 +460,7 @@ def main():
     environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
     with tempfile.TemporaryDirectory(prefix="blitz-downloader-") as temporary:
         root = Path(temporary)
-        for mode in ("range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
+        for mode in ("clear-queue", "range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
                      "action-directories", "power-success", "power-cancel", "action-failure", "action-storage", "settings-failure", "pending-power-cancel", "power-pause"):
             with fixture() as (_, base):
                 subprocess.run([executable, mode, base, str(root / mode)],

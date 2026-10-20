@@ -47,7 +47,7 @@ typedef struct {
     int queue_running;
     char error[256];
     size_t pending_actions;
-    completion_action_t armed_action;
+    completion_action_t enabled_action;
     int64_t countdown_ms; // -1 when no countdown is pending.
 } downloader_snapshot_t;
 
@@ -60,7 +60,7 @@ typedef struct {
 } downloader_services_t;
 
 typedef enum {
-    DOWNLOAD_NOTICE_COMPLETED, DOWNLOAD_NOTICE_ARMED, DOWNLOAD_NOTICE_DISARMED,
+    DOWNLOAD_NOTICE_COMPLETED, DOWNLOAD_NOTICE_ENABLED, DOWNLOAD_NOTICE_DISABLED,
     DOWNLOAD_NOTICE_COUNTDOWN, DOWNLOAD_NOTICE_ACTION_ISSUED,
     DOWNLOAD_NOTICE_ACTION_ACCEPTED, DOWNLOAD_NOTICE_ACTION_FAILED, DOWNLOAD_NOTICE_NEEDS_ATTENTION
 } downloader_notice_kind_t;
@@ -82,8 +82,8 @@ int downloader_get_settings(downloader_t *context, settings_t *settings,
                             char **override, downloader_error_t *error);
 int downloader_update_settings(downloader_t *context, const settings_t *settings,
                                downloader_error_t *error);
-int downloader_arm_power(downloader_t *context, downloader_error_t *error);
-int downloader_cancel_power(downloader_t *context, downloader_error_t *error);
+int downloader_enable_on_complete_action(downloader_t *context, downloader_error_t *error);
+int downloader_disable_on_complete_action(downloader_t *context, downloader_error_t *error);
 // Nonblocking notification retrieval: 1 notice, 0 none, -1 invalid arguments.
 int downloader_next_notice(downloader_t *context, downloader_notice_t *notice,
                            downloader_error_t *error);
@@ -103,6 +103,9 @@ typedef struct {
 int downloader_resolve_issue(downloader_t *context, const downloader_recovery_request_t *request,
                              downloader_error_t *error);
 int downloader_start_queue(downloader_t *context, downloader_error_t *error);
+// Clear completed entries from the list; all unfinished jobs remain unchanged.
+// Files and parts are retained. cleared may be NULL. On-complete actions are disabled.
+int downloader_clear_completed(downloader_t *context, size_t *cleared, downloader_error_t *error);
 // A snapshot owns its records and strings. Clear it before reusing the output.
 int downloader_history(downloader_t *context, downloader_snapshot_t *snapshot,
                        downloader_error_t *error);

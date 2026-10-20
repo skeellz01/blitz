@@ -1,5 +1,5 @@
 //
-// Persistent preferences. A saved power action still needs arming for each run.
+// Persistent preferences. A saved on-complete action still needs enabling for each run.
 //
 #ifndef BLITZ_SETTINGS_H
 #define BLITZ_SETTINGS_H

@@ -143,6 +143,10 @@ static void test_database(const char *root) {
     CHECK(strcmp(saved->url, record.url) == 0 && strcmp(saved->error, record.error) == 0 &&
           strcmp(saved->destination, record.destination) == 0 && saved->completed_bytes == 12);
 
+    db_record_t completed = record;
+    completed.id = completed.queue_order = 2; completed.status = DB_COMPLETED;
+    completed.completed_bytes = completed.total_size;
+    CHECK(db_insert(database, &completed, &error) == 0);
     char *csv = file_join(directory, "downloads.csv");
     char *blocked = file_join(directory, "downloads.csv.tmp");
     CHECK(csv && blocked);
@@ -154,12 +158,26 @@ static void test_database(const char *root) {
     record.completed_bytes = 20;
     CHECK(db_update(database, &record, &error) == -1);
     CHECK(db_get(database, 1, &saved, &error) == 0 && saved->completed_bytes == 12);
+    size_t cleared = 99;
+    CHECK(db_clear_completed(database, &cleared, &error) == -1 && cleared == 0);
+    CHECK(db_get(database, 1, &saved, &error) == 0 && saved->status == DB_FAILED);
+    CHECK(db_get(database, 2, &saved, &error) == 0 && saved->status == DB_COMPLETED);
     unsigned char *unchanged = NULL;
     size_t unchanged_size;
     CHECK(file_read_all(csv, &unchanged, &unchanged_size, &file_error) == 0);
     CHECK(unchanged_size == original_size && memcmp(unchanged, original, original_size) == 0);
     free(unchanged);
     CHECK(file_remove_tree(blocked, &file_error) == 0);
+    record.id = record.queue_order = 3; record.status = DB_ONGOING;
+    CHECK(db_insert(database, &record, &error) == 0);
+    CHECK(db_clear_completed(database, &cleared, &error) == 0 && cleared == 1);
+    CHECK(db_get(database, 3, &saved, &error) == 0 && saved->status == DB_ONGOING);
+    CHECK(db_clear_completed(database, &cleared, &error) == 0 && cleared == 0);
+    db_close(database);
+    CHECK(db_open(directory, &database, &error) == 0);
+    CHECK(db_get(database, 1, &saved, &error) == 0 && saved->status == DB_FAILED);
+    CHECK(db_get(database, 2, &saved, &error) == 0 && saved->status == DB_CLEARED);
+    CHECK(db_next_numbers(database, &id, &order, &error) == 0 && id == 4 && order == 4);
     db_close(database);
 
     // Unknown schemas and truncated quoted records must never be reset to empty.

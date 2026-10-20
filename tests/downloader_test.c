@@ -258,6 +258,40 @@ static void test_queue(const char *base, const char *root) {
     CHECK(downloader_close(context, NULL) == 0);
 }
 
+static void test_clear_queue(const char *base, const char *root) {
+    downloader_t *context = open_context(root);
+    const char *paths[] = {"/gated/a.bin", "/gated/b.bin", "/gated/c.bin", "/gated/d.bin", "/gated/e.bin"};
+    for (size_t i = 0; i < 5; i++) enqueue(context, base, paths[i]);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    wait_held(base, 30);
+    size_t cleared = 0;
+    CHECK(downloader_clear_completed(context, &cleared, NULL) == 0 && cleared == 0);
+    downloader_snapshot_t state = history(context);
+    CHECK(state.count == 5 && state.active == 3 && state.queue_running);
+    for (size_t i = 0; i < 3; i++) CHECK(state.records[i].id == i + 1 && state.records[i].status == DB_ONGOING);
+    CHECK(state.records[3].status == DB_QUEUED && state.records[4].status == DB_QUEUED);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/fail/gated/a.bin");
+    for (size_t i = 1; i < 5; i++) {
+        char command[128]; snprintf(command, sizeof(command), "/control/release%s", paths[i]); action(base, command);
+    }
+    state = wait_terminal(context, 5);
+    CHECK(state.records[0].status == DB_FAILED);
+    for (size_t i = 1; i < 5; i++) check_output(&state.records[i], 1, DATA_SIZE);
+    CHECK(downloader_clear_completed(context, &cleared, NULL) == 0 && cleared == 4);
+    // Clearing the list must leave published bytes and snapshot copies intact.
+    for (size_t i = 1; i < 5; i++) check_output(&state.records[i], 1, DATA_SIZE);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_clear_completed(context, &cleared, NULL) == 0 && cleared == 0);
+    CHECK(downloader_close(context, NULL) == 0);
+    context = open_context(root); state = history(context);
+    CHECK(state.count == 1 && state.records[0].status == DB_FAILED && state.active == 0);
+    downloader_snapshot_clear(&state);
+    CHECK(enqueue(context, base, "/normal/new.bin") == 6);
+    CHECK(resume_download(context, 4, NULL) == -1);
+    CHECK(downloader_close(context, NULL) == 0);
+}
+
 static void test_saved_queue(const char *base, const char *root) {
     downloader_t *context = open_context(root);
     const char *paths[] = {"/gated/saved-a.bin", "/gated/saved-b.bin", "/gated/saved-c.bin", "/gated/saved-d.bin"};
@@ -576,7 +610,7 @@ static downloader_snapshot_t wait_countdown(downloader_t *context) {
         downloader_snapshot_clear(&state);
         pause_briefly();
     }
-    CHECK(0 && "No power countdown");
+    CHECK(0 && "No on-complete countdown");
     downloader_snapshot_t empty = {0};
     return empty;
 }
@@ -682,7 +716,7 @@ static void test_action_directories(const char *base, const char *root) {
     CHECK(strcmp(saved.download_directory, e) == 0 && saved.completion_action == SETTINGS_ACTION_OPEN_FILE && *override == 0);
     settings_clear(&saved); free(override);
     state = history(context);
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     downloader_snapshot_clear(&state);
     CHECK(downloader_close(context, NULL) == 0 && action_count(&fake) == before);
     free(retry_path); free(collision);
@@ -696,24 +730,24 @@ static void test_power_success(const char *base, const char *root) {
     char *directory = file_join(root, "Downloads");
     downloader_t *context = open_fake(root, directory, &fake);
     preferences(context, directory, SETTINGS_ACTION_RESTART);
-    CHECK(downloader_arm_power(context, NULL) == -1);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == -1);
     enqueue(context, base, "/gated/power.bin");
     enqueue(context, base, "/normal/second.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     CHECK(downloader_start_queue(context, NULL) == 0);
     wait_held(base, 10);
-    // Work added during the run joins it, and needs renewed explicit arming.
+    // Work added during the run joins it, and needs renewed explicit enabling.
     enqueue(context, base, "/normal/third.bin");
     downloader_snapshot_t state = history(context);
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     downloader_snapshot_clear(&state);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     action(base, "/control/release/gated/power.bin");
     state = wait_terminal(context, 3);
     for (size_t i = 0; i < 3; i++) check_output(&state.records[i], 1, DATA_SIZE);
     downloader_snapshot_clear(&state);
     state = wait_countdown(context);
-    CHECK(state.countdown_ms == 60000 && state.armed_action == SETTINGS_ACTION_RESTART);
+    CHECK(state.countdown_ms == 60000 && state.enabled_action == SETTINGS_ACTION_RESTART);
     downloader_snapshot_clear(&state);
     CHECK(action_count(&fake) == 0);
     advance_clock(&fake, 59999);
@@ -725,7 +759,7 @@ static void test_power_success(const char *base, const char *root) {
     wait_notice(context, DOWNLOAD_NOTICE_ACTION_ACCEPTED);
     CHECK(fake.actions[0] == ACTION_RESTART);
     state = history(context);
-    CHECK(!state.queue_running && state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(!state.queue_running && state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     downloader_snapshot_clear(&state);
     advance_clock(&fake, 100000);
     for (unsigned i = 0; i < 20; i++) pause_briefly();
@@ -734,21 +768,21 @@ static void test_power_success(const char *base, const char *root) {
     thread_sync_lock(fake.sync); fake.reject = 1; thread_sync_unlock(fake.sync);
     preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
     enqueue(context, base, "/normal/rejected.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
     state = wait_terminal(context, 4); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
     advance_clock(&fake, 60000);
     wait_actions(&fake, 2);
     wait_notice(context, DOWNLOAD_NOTICE_ACTION_FAILED);
     state = history(context);
-    CHECK(state.records[3].status == DB_COMPLETED && state.armed_action == SETTINGS_ACTION_NONE);
+    CHECK(state.records[3].status == DB_COMPLETED && state.enabled_action == SETTINGS_ACTION_NONE);
     downloader_snapshot_clear(&state);
     CHECK(fake.actions[1] == ACTION_SHUTDOWN);
     advance_clock(&fake, 60000);
     CHECK(downloader_close(context, NULL) == 0 && action_count(&fake) == 2);
     context = open_fake(root, directory, &fake);
     state = history(context);
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1 && !state.queue_running);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1 && !state.queue_running);
     downloader_snapshot_clear(&state);
     CHECK(downloader_close(context, NULL) == 0 && action_count(&fake) == 2);
     clear_fake(&fake); free(directory);
@@ -761,17 +795,17 @@ static void test_power_cancel(const char *base, const char *root) {
     downloader_t *context = open_fake(root, directory, &fake);
     preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
     enqueue(context, base, "/normal/cancel.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
     downloader_snapshot_t state = wait_terminal(context, 1); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
-    CHECK(downloader_cancel_power(context, NULL) == 0);
+    CHECK(downloader_disable_on_complete_action(context, NULL) == 0);
     advance_clock(&fake, 60000);
     state = history(context);
-    CHECK(state.countdown_ms == -1 && state.armed_action == SETTINGS_ACTION_NONE);
+    CHECK(state.countdown_ms == -1 && state.enabled_action == SETTINGS_ACTION_NONE);
     downloader_snapshot_clear(&state);
     enqueue(context, base, "/gated/new.bin");
     wait_held(base, 10);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     action(base, "/control/release/gated/new.bin");
     state = wait_terminal(context, 2); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
@@ -779,32 +813,32 @@ static void test_power_cancel(const char *base, const char *root) {
     enqueue(context, base, "/gated/newer.bin");
     wait_held(base, 10);
     state = history(context);
-    CHECK(state.countdown_ms == -1 && state.armed_action == SETTINGS_ACTION_NONE);
+    CHECK(state.countdown_ms == -1 && state.enabled_action == SETTINGS_ACTION_NONE);
     downloader_snapshot_clear(&state);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     preferences(context, directory, SETTINGS_ACTION_RESTART);
     state = history(context);
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE);
     downloader_snapshot_clear(&state);
     action(base, "/control/release/gated/newer.bin");
     state = wait_terminal(context, 3); downloader_snapshot_clear(&state);
     CHECK(action_count(&fake) == 0);
     enqueue(context, base, "/gated/settings-cancel.bin");
     wait_held(base, 10);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     action(base, "/control/release/gated/settings-cancel.bin");
     state = wait_terminal(context, 4); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
     preferences(context, directory, SETTINGS_ACTION_RESTART);
     state = history(context);
-    CHECK(state.countdown_ms == -1 && state.armed_action == SETTINGS_ACTION_NONE);
+    CHECK(state.countdown_ms == -1 && state.enabled_action == SETTINGS_ACTION_NONE);
     downloader_snapshot_clear(&state);
     advance_clock(&fake, 60000);
     CHECK(action_count(&fake) == 0);
-    // Closing during a later countdown suppresses expiry and startup is disarmed.
+    // Closing during a later countdown suppresses expiry and startup is disabled.
     enqueue(context, base, "/gated/closing.bin");
     wait_held(base, 10);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     action(base, "/control/release/gated/closing.bin");
     state = wait_terminal(context, 5); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
@@ -812,7 +846,17 @@ static void test_power_cancel(const char *base, const char *root) {
     advance_clock(&fake, 60000);
     context = open_fake(root, directory, &fake);
     state = history(context);
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    downloader_snapshot_clear(&state);
+    enqueue(context, base, "/normal/clear-power.bin");
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    state = wait_terminal(context, 6); downloader_snapshot_clear(&state);
+    state = wait_countdown(context); downloader_snapshot_clear(&state);
+    size_t cleared = 0;
+    CHECK(downloader_clear_completed(context, &cleared, NULL) == 0 && cleared == 6);
+    advance_clock(&fake, 60000);
+    state = history(context);
+    CHECK(state.count == 0 && state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     downloader_snapshot_clear(&state);
     CHECK(downloader_close(context, NULL) == 0 && action_count(&fake) == 0);
     clear_fake(&fake); free(directory);
@@ -826,7 +870,7 @@ static void test_action_failure(const char *base, const char *root, int storage_
     preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
     enqueue(context, base, "/gated/failure.bin");
     if (!storage_error) enqueue(context, base, "/normal/good.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
     wait_held(base, 10);
     char *blocked = file_join(root, "data/downloads.csv.tmp");
     if (storage_error) CHECK(file_make_dirs(blocked, NULL) == 0);
@@ -838,7 +882,7 @@ static void test_action_failure(const char *base, const char *root, int storage_
         downloader_snapshot_clear(&state);
         CHECK(i != 999); pause_briefly();
     }
-    CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     if (!storage_error) CHECK(state.records[0].status == DB_FAILED && state.records[1].status == DB_COMPLETED);
     downloader_snapshot_clear(&state);
     if (!storage_error) {
@@ -846,13 +890,13 @@ static void test_action_failure(const char *base, const char *root, int storage_
         // Retrying one during its countdown cancels that countdown immediately.
         enqueue(context, base, "/gated/later.bin");
         wait_held(base, 10);
-        CHECK(downloader_arm_power(context, NULL) == 0);
+        CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
         action(base, "/control/release/gated/later.bin");
         state = wait_terminal(context, 3); downloader_snapshot_clear(&state);
         state = wait_countdown(context); downloader_snapshot_clear(&state);
         CHECK(resume_download(context, 1, NULL) == 0);
         state = wait_terminal(context, 3);
-        CHECK(state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+        CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
         downloader_snapshot_clear(&state);
     }
     advance_clock(&fake, 120000);
@@ -932,7 +976,7 @@ static void test_pending_power_cancel(const char *base, const char *root) {
     preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
     enqueue(context, base, "/gated/pending-power.bin");
     wait_held(base, 10);
-    CHECK(downloader_arm_power(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
     action(base, "/control/release/gated/pending-power.bin");
     downloader_snapshot_t state = wait_terminal(context, 2); downloader_snapshot_clear(&state);
     state = wait_countdown(context); downloader_snapshot_clear(&state);
@@ -945,8 +989,8 @@ static void test_pending_power_cancel(const char *base, const char *root) {
         CHECK(i != 999); pause_briefly();
     }
     CHECK(action_count(&fake) == 1);
-    CHECK(downloader_cancel_power(context, NULL) == 0);
-    wait_notice(context, DOWNLOAD_NOTICE_DISARMED);
+    CHECK(downloader_disable_on_complete_action(context, NULL) == 0);
+    wait_notice(context, DOWNLOAD_NOTICE_DISABLED);
     thread_sync_lock(fake.sync);
     fake.open_released = 1;
     thread_sync_broadcast(fake.sync);
@@ -970,14 +1014,14 @@ static void test_power_pause(const char *base, const char *root) {
     downloader_t *context = open_fake(root, directory, &fake);
     preferences(context, directory, SETTINGS_ACTION_RESTART);
     enqueue(context, base, "/pause/power-pause.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
     wait_held(base, 10);
     action(base, "/control/release-after/pause/power-pause.bin");
     CHECK(downloader_close(context, NULL) == 0 && action_count(&fake) == 0);
     advance_clock(&fake, 60000);
     context = open_fake(root, directory, &fake);
     downloader_snapshot_t state = history(context);
-    CHECK(state.records[0].status == DB_PAUSED && state.armed_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(state.records[0].status == DB_PAUSED && state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
     downloader_snapshot_clear(&state);
     CHECK(downloader_start_queue(context, NULL) == 0);
     state = wait_terminal(context, 1);
@@ -1201,10 +1245,10 @@ static void test_digests(const char *base, const char *root) {
     downloader_t *context = open_fake(root, directory, &fake);
     preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
     enqueue(context, base, "/bad-digest/file.bin");
-    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
     downloader_snapshot_t state = wait_terminal(context, 1);
     CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue == DB_ISSUE_CHECKSUM_MISMATCH);
-    CHECK(state.countdown_ms == -1 && state.armed_action == SETTINGS_ACTION_NONE && action_count(&fake) == 0);
+    CHECK(state.countdown_ms == -1 && state.enabled_action == SETTINGS_ACTION_NONE && action_count(&fake) == 0);
     CHECK(file_exists(state.records[0].destination, NULL) == 0);
     CHECK(*state.records[0].expected_sha256 && *state.records[0].actual_sha256);
     decide(context, &state.records[0], DOWNLOAD_RECOVERY_CANCEL, NULL);
@@ -1247,6 +1291,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "basic") == 0) test_basic(base, root);
     else if (strcmp(mode, "filenames") == 0) test_filenames(base, root);
     else if (strcmp(mode, "queue") == 0) test_queue(base, root);
+    else if (strcmp(mode, "clear-queue") == 0) test_clear_queue(base, root);
     else if (strcmp(mode, "saved-queue") == 0) test_saved_queue(base, root);
     else if (strcmp(mode, "pause") == 0) test_pause(base, root, 0);
     else if (strcmp(mode, "changed") == 0) test_pause(base, root, 1);

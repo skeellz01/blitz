@@ -33,7 +33,7 @@
 #define GREEN   0x65d6a4u
 #define RED     0xf38b97u
 
-typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ARM, D_RECOVERY, D_LINK } dialog_t;
+typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ENABLE_ACTION, D_RECOVERY, D_LINK } dialog_t;
 typedef struct { int y, x, w; uint32_t key; } hit_t;
 typedef struct {
     downloader_t *context;
@@ -223,7 +223,7 @@ static int refresh(ui_t *u, downloader_error_t *error) {
     downloader_notice_t n;
     while (downloader_next_notice(u->context, &n, NULL) == 1) {
         const char *message = n.kind == DOWNLOAD_NOTICE_COUNTDOWN ?
-            "Queue completed successfully. Press F8 to cancel the power countdown." : n.message;
+            "Queue completed successfully. Press F8 to disable the on-complete action." : n.message;
         if (n.kind == DOWNLOAD_NOTICE_NEEDS_ATTENTION) {
             char warning[512]; snprintf(warning, sizeof(warning), "Download #%" PRIu64 ": %.400s Press r to review.", n.id, message);
             notify_ui(u, warning, AMBER);
@@ -274,15 +274,15 @@ static int create_modal(ui_t *u) {
 
 static int open_dialog(ui_t *u, dialog_t dialog) {
     close_dialog(u); u->dialog = dialog; u->detail_scroll = 0;
-    if (dialog == D_QUIT || dialog == D_ARM) u->focus = 0; // Stay/cancel is selected.
-    if (dialog == D_SETTINGS || dialog == D_ARM) {
+    if (dialog == D_QUIT || dialog == D_ENABLE_ACTION) u->focus = 0; // Stay/cancel is selected.
+    if (dialog == D_SETTINGS || dialog == D_ENABLE_ACTION) {
         downloader_error_t e = {0};
         if (downloader_get_settings(u->context, &u->settings, &u->override, &e) != 0) {
             close_dialog(u); notify_ui(u, e.message, RED); return 0;
         }
-        if (dialog == D_ARM && u->settings.completion_action != SETTINGS_ACTION_SHUTDOWN &&
+        if (dialog == D_ENABLE_ACTION && u->settings.completion_action != SETTINGS_ACTION_SHUTDOWN &&
             u->settings.completion_action != SETTINGS_ACTION_RESTART) {
-            close_dialog(u); notify_ui(u, "Choose Shutdown or Restart in Settings before arming a power action.", AMBER); return 0;
+            close_dialog(u); notify_ui(u, "Choose Shutdown or Restart in Settings before enabling an on-complete action.", AMBER); return 0;
         }
     }
     if (dialog == D_RECOVERY || dialog == D_LINK) {
@@ -544,7 +544,7 @@ static void draw_modal(ui_t *u) {
     if (!u->modal) return;
     struct ncplane *p = u->modal;
     int w = u->modal_w, h = u->modal_h;
-    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ARM POWER ACTION", "DOWNLOAD RECOVERY", "REPLACEMENT LINK"};
+    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ENABLE ON-COMPLETE ACTION", "DOWNLOAD RECOVERY", "REPLACEMENT LINK"};
     box(u, p, 0, 0, h, w, titles[u->dialog]);
     text(u, p, 1, w - 12, 10, MUTED, PANEL, "Esc  Close");
     if (u->dialog == D_RECOVERY) {
@@ -592,8 +592,8 @@ static void draw_modal(ui_t *u) {
         text(u, p, 4, 3, w - 6, MUTED, PANEL, "SAVED DOWNLOAD DIRECTORY (absolute path)");
         button(u, p, 7, 3, "Reset to default", u->focus == 1, (UI_BUTTON_BASE + 1));
         button(u, p, 9, 3, settings_action_name(u->settings.completion_action), u->focus == 2, (UI_BUTTON_BASE + 2));
-        text(u, p, 10, 3, w - 6, MUTED, PANEL, "Enter/Space cycles the completion action.");
-        text(u, p, 12, 3, w - 6, AMBER, PANEL, "Shutdown / Restart must be armed for each queue run.");
+        text(u, p, 10, 3, w - 6, MUTED, PANEL, "Enter/Space cycles the on-complete action.");
+        text(u, p, 12, 3, w - 6, AMBER, PANEL, "Shutdown / Restart must be enabled for each queue run.");
         if (u->override && *u->override)
             fmt(u, p, 13, 3, w - 6, AMBER, PANEL, "Session override: %s", u->override);
         else text(u, p, 13, 3, w - 6, MUTED, PANEL, "Directory changes apply only to newly added downloads.");
@@ -602,8 +602,8 @@ static void draw_modal(ui_t *u) {
     } else if (u->dialog == D_HELP) {
         const char *lines[] = {
             "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open scrollable details",
-            "ACTIONS", "n  Add URL             s  Start queue", "r  Retry / resume      ,  Settings", "a  Arm power action    F8 Cancel / disarm (everywhere)",
-            "q  Quit                Esc Close dialog", "Mouse: click filters, downloads and buttons; wheel scrolls.",
+            "ACTIONS", "n  Add URL             s  Start queue", "r  Retry / resume      ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
+            "c  Clear completed      q  Quit   Esc Close dialog", "Mouse: click filters, downloads and buttons; wheel scrolls.",
             "FORMS", "Tab selects fields/buttons. Enter activates. Esc discards.",
             "In the URL field, Enter queues; Ctrl-S adds and starts.", "Global shortcuts stay out of your typed URLs and paths."};
         for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
@@ -617,12 +617,12 @@ static void draw_modal(ui_t *u) {
         text(u, p, 6, 3, w - 6, MUTED, PANEL, "Downloads can be resumed next time you open Blitz.");
         button(u, p, 9, 3, "Stay", u->focus == 0, (UI_BUTTON_BASE + 0));
         button(u, p, 9, 17, "Pause & exit", u->focus == 1, (UI_BUTTON_BASE + 1));
-    } else if (u->dialog == D_ARM) {
-        fmt(u, p, 3, 3, w - 6, AMBER, PANEL, "Arm %s for this queue run?", settings_action_name(u->settings.completion_action));
+    } else if (u->dialog == D_ENABLE_ACTION) {
+        fmt(u, p, 3, 3, w - 6, AMBER, PANEL, "Enable %s for this queue run?", settings_action_name(u->settings.completion_action));
         text(u, p, 5, 3, w - 6, MUTED, PANEL, "A fully successful run starts a 60-second countdown.");
-        text(u, p, 6, 3, w - 6, MUTED, PANEL, "Press F8 at any time to cancel. Saving a preference never arms it.");
+        text(u, p, 6, 3, w - 6, MUTED, PANEL, "Press F8 to disable. Saving a preference never enables it.");
         button(u, p, 9, 3, "Cancel", u->focus == 0, (UI_BUTTON_BASE + 0));
-        button(u, p, 9, 20, "Arm action", u->focus == 1, (UI_BUTTON_BASE + 1));
+        button(u, p, 9, 20, "Enable action", u->focus == 1, (UI_BUTTON_BASE + 1));
     }
     if (*u->dialog_error) text(u, p, h - 2, 3, w - 6, RED, PANEL, u->dialog_error);
     if (u->reader) {
@@ -643,16 +643,16 @@ static int draw(ui_t *u) {
     if (u->cols < 80 || u->rows < 24) {
         text(u, u->screen, u->rows / 2 - 1, 1, u->cols - 2, CYAN, BG, "BLITZ  /  A little more room, please.");
         text(u, u->screen, u->rows / 2 + 1, 1, u->cols - 2, WHITE, BG, "Resize to at least 80 columns x 24 rows.");
-        text(u, u->screen, u->rows - 1, 1, u->cols - 2, MUTED, BG, u->small_quit ? "q again: confirm pause & exit / F8 Cancel power" : "Downloads continue. q Quit / F8 Cancel power");
+        text(u, u->screen, u->rows - 1, 1, u->cols - 2, MUTED, BG, u->small_quit ? "q again: confirm pause & exit / F8 Disable action" : "Downloads continue. q Quit / F8 Disable action");
         if (u->snapshot.countdown_ms >= 0)
-            fmt(u, u->screen, 0, 0, u->cols, BG, AMBER, "%s in %" PRId64 "s | F8 CANCEL",
-                settings_action_name(u->snapshot.armed_action), (u->snapshot.countdown_ms + 999) / 1000);
-        else if (u->snapshot.armed_action != SETTINGS_ACTION_NONE)
-            text(u, u->screen, 0, 0, u->cols, BG, AMBER, "POWER ARMED | F8 DISARM");
+            fmt(u, u->screen, 0, 0, u->cols, BG, AMBER, "%s in %" PRId64 "s | F8 DISABLE",
+                settings_action_name(u->snapshot.enabled_action), (u->snapshot.countdown_ms + 999) / 1000);
+        else if (u->snapshot.enabled_action != SETTINGS_ACTION_NONE)
+            text(u, u->screen, 0, 0, u->cols, BG, AMBER, "ON-COMPLETE ACTION ENABLED | F8 DISABLE");
         return notcurses_render(u->nc);
     }
-    fmt(u, u->screen, 1, 3, 40, CYAN, BG, "%s  B L I T Z", u->ascii ? ">>" : "↯");
-    text(u, u->screen, 2, 3, 55, MUTED, BG, "LESS WAITING. MORE MOMENTUM.");
+    fmt(u, u->screen, 1, 3, 40, CYAN, BG, "%s  B L I T Z ", u->ascii ? ">>" : "↯");
+    text(u, u->screen, 2, 3, 55, MUTED, BG, "DOWNLOAD MANAGER");
     fmt(u, u->screen, 1, u->cols - 27, 24, u->snapshot.queue_running ? GREEN : AMBER, BG,
         "%s  QUEUE %s", u->snapshot.queue_running ? (u->frame % 10 < 5 ? "*" : "+") : "o",
         u->snapshot.queue_running ? "RUNNING" : "STOPPED");
@@ -691,18 +691,18 @@ static int draw(ui_t *u) {
     const char *notice = actions_monotonic_ms() < u->notice_until ? u->notice :
         u->snapshot.queue_running ? "Queue is running. New downloads join this run." : "Ready when you are. Add a URL, then start the queue.";
     text(u, u->screen, u->rows - 3, 3, u->cols - 6, actions_monotonic_ms() < u->notice_until ? u->notice_color : MUTED, BG, notice);
-    const char *shortcuts[] = {"n Add", "s Start", "r Resume", ", Settings", "a Arm", "F8 Cancel", "? Help", "q Quit"};
-    const uint32_t keys[] = {'n','s','r',',','a',NCKEY_F08,'?','q'};
+    const char *shortcuts[] = {"n Add", "s Start", "r Resume", "c Clear", u->cols < 110 ? ", Set" : ", Settings", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
+    const uint32_t keys[] = {'n','s','r','c',',','a',NCKEY_F08,'?','q'};
     x = 3;
-    for (int i = 0; i < 8; i++) {
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         int w = (int)strlen(shortcuts[i]); text(u, u->screen, u->rows - 1, x, w, CYAN, BG, shortcuts[i]);
         if (u->dialog == D_NONE || keys[i] == NCKEY_F08) hit(u, u->rows - 1, x, w, keys[i]);
-        x += w + 2;
+        x += w + (u->cols < 110 ? 1 : 2);
     }
     if (!u->reader) notcurses_cursor_disable(u->nc);
     draw_modal(u);
     // Countdown sits above the modal stack; F8 always routes before form input.
-    if (u->snapshot.countdown_ms >= 0 || u->snapshot.armed_action != SETTINGS_ACTION_NONE) {
+    if (u->snapshot.countdown_ms >= 0 || u->snapshot.enabled_action != SETTINGS_ACTION_NONE) {
         if (!u->banner) {
             ncplane_options opts = {.y = 0, .x = 0, .rows = 1, .cols = (unsigned)u->cols, .name = "blitz-power"};
             u->banner = ncplane_create(u->screen, &opts);
@@ -710,9 +710,9 @@ static int draw(ui_t *u) {
         }
         fill(u->banner, 0, 0, 1, u->cols, AMBER);
         if (u->snapshot.countdown_ms >= 0)
-            fmt(u, u->banner, 0, 2, u->cols - 4, BG, AMBER, "%s in %" PRId64 "s  |  F8 CANCEL",
-                settings_action_name(u->snapshot.armed_action), (u->snapshot.countdown_ms + 999) / 1000);
-        else fmt(u, u->banner, 0, 2, u->cols - 4, BG, AMBER, "%s ARMED FOR THIS RUN  |  F8 DISARM", settings_action_name(u->snapshot.armed_action));
+            fmt(u, u->banner, 0, 2, u->cols - 4, BG, AMBER, "%s in %" PRId64 "s  |  F8 DISABLE",
+                settings_action_name(u->snapshot.enabled_action), (u->snapshot.countdown_ms + 999) / 1000);
+        else fmt(u, u->banner, 0, 2, u->cols - 4, BG, AMBER, "%s ENABLED FOR THIS RUN  |  F8 DISABLE", settings_action_name(u->snapshot.enabled_action));
         ncplane_move_top(u->banner); hit(u, 0, 0, u->cols, NCKEY_F08);
     } else if (u->banner) { ncplane_destroy(u->banner); u->banner = NULL; }
     return notcurses_render(u->nc);
@@ -784,13 +784,13 @@ static int activate(ui_t *u, int focus) {
         if (downloader_update_settings(u->context, &u->settings, &error)) {
             snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
         }
-        close_dialog(u); notify_ui(u, "Settings saved. New jobs use the effective directory. Power action disarmed.", CYAN);
+        close_dialog(u); notify_ui(u, "Settings saved. New jobs use the effective directory. On-complete action disabled.", CYAN);
     } else if (u->dialog == D_QUIT) {
         if (focus == 1) u->quitting = 1; else close_dialog(u);
-    } else if (u->dialog == D_ARM) {
+    } else if (u->dialog == D_ENABLE_ACTION) {
         if (focus == 0) close_dialog(u);
-        else if (downloader_arm_power(u->context, &error)) snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
-        else { close_dialog(u); notify_ui(u, "Power action armed for this run. F8 cancels it everywhere.", AMBER); }
+        else if (downloader_enable_on_complete_action(u->context, &error)) snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
+        else { close_dialog(u); notify_ui(u, "On-complete action enabled for this run. F8 disables it everywhere.", AMBER); }
     } else close_dialog(u);
     return 0;
 }
@@ -800,7 +800,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     if (in->evtype == NCTYPE_RELEASE) return 0;
     if (key == NCKEY_RESIZE) return reflow(u);
     if (key == NCKEY_F08) {
-        downloader_error_t e = {0}; action_result(u, downloader_cancel_power(u->context, &e), &e, "Power action cancelled / disarmed."); return 0;
+        downloader_error_t e = {0}; action_result(u, downloader_disable_on_complete_action(u->context, &e), &e, "On-complete action disabled."); return 0;
     }
     if (key == NCKEY_EOF || key == (uint32_t)-1) { u->quitting = 1; return 0; }
     if (key == NCKEY_BUTTON1) {
@@ -838,10 +838,10 @@ static int handle_input(ui_t *u, ncinput *in) {
             return 0;
         }
         if (key == NCKEY_TAB) {
-            int count = (u->dialog == D_ADD || u->dialog == D_RECOVERY) ? 4 : u->dialog == D_LINK ? 3 : u->dialog == D_SETTINGS ? 5 : u->dialog == D_QUIT || u->dialog == D_ARM ? 2 : 1;
+            int count = (u->dialog == D_ADD || u->dialog == D_RECOVERY) ? 4 : u->dialog == D_LINK ? 3 : u->dialog == D_SETTINGS ? 5 : u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION ? 2 : 1;
             u->focus = (u->focus + (ncinput_shift_p(in) ? count - 1 : 1)) % count; return 0;
         }
-        if ((key == NCKEY_LEFT || key == NCKEY_RIGHT) && !u->reader && (u->dialog == D_QUIT || u->dialog == D_ARM)) { u->focus = !u->focus; return 0; }
+        if ((key == NCKEY_LEFT || key == NCKEY_RIGHT) && !u->reader && (u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION)) { u->focus = !u->focus; return 0; }
         if (key == NCKEY_ENTER || key == '\r' || key == '\n')
             return activate(u, u->reader && u->focus == 0 ? ((u->dialog == D_ADD || u->dialog == D_LINK) ? 1 : 3) : u->focus);
         if (u->dialog == D_ADD && ((ncinput_ctrl_p(in) && key == 's') || key == 19)) return activate(u, 2);
@@ -866,9 +866,17 @@ static int handle_input(ui_t *u, ncinput *in) {
     else if (key == 'n') return open_dialog(u, D_ADD);
     else if (key == ',') return open_dialog(u, D_SETTINGS);
     else if (key == '?') return open_dialog(u, D_HELP);
-    else if (key == 'a') return open_dialog(u, D_ARM);
+    else if (key == 'a') return open_dialog(u, D_ENABLE_ACTION);
     else if (key == 'q' || key == 3 || (ncinput_ctrl_p(in) && key == 'c')) {
         if (u->snapshot.active) return open_dialog(u, D_QUIT); else u->quitting = 1;
+    } else if (key == 'c') {
+        downloader_error_t e = {0}; size_t cleared = 0;
+        if (downloader_clear_completed(u->context, &cleared, &e) != 0) notify_ui(u, e.message, RED);
+        else {
+            char message[160];
+            snprintf(message, sizeof(message), "Cleared %zu completed entries. Files kept. On-complete action disabled.", cleared);
+            notify_ui(u, message, CYAN);
+        }
     } else if (key == 's') {
         downloader_error_t e = {0}; action_result(u, downloader_start_queue(u->context, &e), &e, "Queue started. Downloads are on their way.");
     } else if (key == 'r') {
