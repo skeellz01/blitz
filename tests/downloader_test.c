@@ -976,10 +976,82 @@ static void test_power_pause(const char *base, const char *root) {
     free(directory); clear_fake(&fake);
 }
 
+static void test_progress_resume(const char *base, const char *root) {
+    downloader_t *context = open_context(root);
+    enqueue(context, base, "/slow/resume-telemetry.bin");
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    int receiving = 0;
+    for (unsigned i = 0; i < 1000 && !receiving; i++) {
+        downloader_snapshot_t state = history(context);
+        receiving = state.progress_count && state.progress[0].received_bytes > 0;
+        downloader_snapshot_clear(&state);
+        if (!receiving) pause_briefly();
+    }
+    CHECK(receiving && downloader_close(context, NULL) == 0);
+    context = open_context(root);
+    downloader_snapshot_t state = history(context);
+    CHECK(state.records[0].status == DB_PAUSED);
+    int64_t saved = state.records[0].completed_bytes;
+    CHECK(saved > 0 && saved < DATA_SIZE);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    int resumed = 0;
+    for (unsigned i = 0; i < 1000 && !resumed; i++) {
+        state = history(context);
+        if (state.progress_count && state.progress[0].phase == DOWNLOAD_TRANSFERRING) {
+            downloader_progress_t *p = &state.progress[0];
+            CHECK(p->live_bytes == saved + p->received_bytes);
+            if (p->received_bytes > 0) resumed = 1;
+        }
+        downloader_snapshot_clear(&state);
+        if (!resumed) pause_briefly();
+    }
+    CHECK(resumed);
+    state = wait_terminal(context, 1);
+    CHECK(state.progress_count == 0);
+    check_output(&state.records[0], 1, DATA_SIZE);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_close(context, NULL) == 0);
+}
+
+static void test_progress(const char *base, const char *root) {
+    downloader_t *context = open_context(root);
+    enqueue(context, base, "/slow/parallel-a.bin");
+    enqueue(context, base, "/slow/parallel-b.bin");
+    enqueue(context, base, "/unknown/slow-stream.bin");
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    int parallel = 0, unknown = 0, ahead = 0;
+    int64_t last[3] = {0};
+    for (unsigned tick = 0; tick < 2000 && !(parallel && unknown && ahead); tick++) {
+        downloader_snapshot_t state = history(context);
+        CHECK(state.progress_count <= DOWNLOAD_ACTIVE_LIMIT);
+        for (size_t i = 0; i < state.progress_count; i++) {
+            downloader_progress_t *p = &state.progress[i];
+            CHECK(p->id >= 1 && p->id <= 3 && p->attempt > 0 && p->sample_ms > 0);
+            CHECK(p->received_bytes >= last[p->id - 1]); last[p->id - 1] = p->received_bytes;
+            CHECK(p->live_bytes >= p->received_bytes && p->live_bytes <= DATA_SIZE);
+            db_record_t *r = &state.records[p->id - 1];
+            if (p->phase == DOWNLOAD_TRANSFERRING && p->live_bytes > r->completed_bytes) ahead = 1;
+            if (p->id <= 2 && p->workers == 10 && p->received_bytes > 0 && p->live_bytes < DATA_SIZE) parallel = 1;
+            if (p->id == 3 && p->workers == 1 && p->received_bytes > 0 && r->total_size == -1) unknown = 1;
+        }
+        downloader_snapshot_clear(&state);
+        pause_briefly();
+    }
+    CHECK(parallel && unknown && ahead);
+    downloader_snapshot_t state = wait_terminal(context, 3);
+    CHECK(state.progress_count == 0);
+    for (size_t i = 0; i < 3; i++) check_output(&state.records[i], 1, DATA_SIZE);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_close(context, NULL) == 0);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     const char *mode = argv[1], *base = argv[2], *root = argv[3];
-    if (strcmp(mode, "basic") == 0) test_basic(base, root);
+    if (strcmp(mode, "progress-resume") == 0) test_progress_resume(base, root);
+    else if (strcmp(mode, "progress") == 0) test_progress(base, root);
+    else if (strcmp(mode, "basic") == 0) test_basic(base, root);
     else if (strcmp(mode, "filenames") == 0) test_filenames(base, root);
     else if (strcmp(mode, "queue") == 0) test_queue(base, root);
     else if (strcmp(mode, "saved-queue") == 0) test_saved_queue(base, root);

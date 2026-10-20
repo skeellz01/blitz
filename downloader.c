@@ -73,6 +73,7 @@ struct downloader {
     thread_pool_t *coordinators;
     active_job_t *active[DOWNLOAD_ACTIVE_LIMIT];
     size_t active_count;
+    uint64_t next_attempt;
     int enabled;
     int closing;
     char fatal[256];
@@ -139,6 +140,8 @@ struct active_job {
     int failed;
     char failure[256];
     char *directory;
+    downloader_progress_t progress; // Protected by state.
+    int64_t recovered_bytes;
 };
 
 // Context open/close belong to the controlling thread. Enforcing the single
@@ -169,6 +172,24 @@ static void job_failure(active_job_t *job, const char *message) {
     thread_sync_lock(job->state);
     if (!job->failed) snprintf(job->failure, sizeof(job->failure), "%s", message);
     job->failed = 1;
+    thread_sync_unlock(job->state);
+}
+
+static void transfer_progress(void *argument, int64_t bytes) {
+    active_job_t *job = argument;
+    thread_sync_lock(job->state);
+    // A valid request cannot exceed INT64_MAX, but aggregate telemetry should
+    // remain defined even if a future transfer strategy repeats body bytes.
+    if (bytes <= INT64_MAX - job->progress.received_bytes)
+        job->progress.received_bytes += bytes;
+    job->progress.live_bytes = job->progress.received_bytes <= INT64_MAX - job->recovered_bytes ?
+        job->recovered_bytes + job->progress.received_bytes : INT64_MAX;
+    thread_sync_unlock(job->state);
+}
+
+static void transfer_phase(active_job_t *job, downloader_phase_t phase) {
+    thread_sync_lock(job->state);
+    job->progress.phase = phase;
     thread_sync_unlock(job->state);
 }
 
@@ -406,8 +427,9 @@ static void download_share(void *argument) {
             int result = -1;
             if (output == NULL) job_failure(job, file_error.message);
             else {
-                result = net_download_range_guarded(job->record.effective_url, job->record.etag,
-                    job->record.total_size, start, start + length - 1, output, &net_error);
+                result = net_download_range_guarded_progress(job->record.effective_url, job->record.etag,
+                    job->record.total_size, start, start + length - 1, output,
+                    transfer_progress, job, &net_error);
                 if (result != 0) job_failure(job, net_error.message);
                 if (result == 0 && file_sync(output, &file_error) != 0) {
                     result = -1;
@@ -477,7 +499,7 @@ static int full_download(active_job_t *job, const char *ready) {
     }
     // One full request is safe even without a validator. Its actual size becomes
     // authoritative if the metadata probe was unknown or changed in the meantime.
-    int result = net_download_file(job->record.url, output, &net_error);
+    int result = net_download_file_progress(job->record.url, output, transfer_progress, job, &net_error);
     if (result != 0) job_failure(job, net_error.message);
     if (result == 0 && file_sync(output, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
     if (fclose(output) != 0) { result = -1; job_failure(job, "Unable to close downloaded file."); }
@@ -615,7 +637,13 @@ static int prepare_job(active_job_t *job) {
     file_error_t file_error = {0};
     if (file_make_dirs(job->directory, &file_error) != 0) { job_failure(job, file_error.message); return -1; }
     if (reuse && scan_parts(job, &job->record.completed_bytes) != 0) return -1;
+    thread_sync_lock(job->state);
+    job->recovered_bytes = job->record.completed_bytes;
+    job->progress.live_bytes = job->recovered_bytes;
+    job->progress.workers = job->record.worker_count;
+    thread_sync_unlock(job->state);
     if (event(job, EVENT_PLAN, 0, 0) != 0) return -1;
+    transfer_phase(job, DOWNLOAD_TRANSFERRING);
     if (resolve_destination_name(job) != 0) return -1;
     // Commit the new generation first. A crash during cleanup cannot associate
     // old bytes with the new validator, even if cleanup is only partly complete.
@@ -660,12 +688,19 @@ static void coordinate_download(void *argument) {
                     }
                 }
                 thread_pool_destroy(workers);
+                transfer_phase(job, DOWNLOAD_ASSEMBLING);
                 if (!job_stopped(job) && assemble(job, ready) == 0) recovered = 1;
             }
         }
     }
     int outcome;
-    if (recovered) outcome = publish(job, ready) == 0 ? 0 : -1;
+    if (recovered) {
+        thread_sync_lock(job->state);
+        job->progress.live_bytes = job->record.total_size;
+        job->progress.phase = DOWNLOAD_PUBLISHING;
+        thread_sync_unlock(job->state);
+        outcome = publish(job, ready) == 0 ? 0 : -1;
+    }
     else {
         thread_sync_lock(job->state);
         outcome = job->failed ? -1 : 1;
@@ -772,6 +807,20 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
             return -1;
         }
         copy.count++;
+    }
+    copy.progress = calloc(DOWNLOAD_ACTIVE_LIMIT, sizeof(*copy.progress));
+    if (copy.progress == NULL) {
+        downloader_snapshot_clear(&copy);
+        snprintf(error, 256, "Unable to allocate progress snapshot.");
+        return -1;
+    }
+    for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) {
+        active_job_t *job = context->active[i];
+        if (job == NULL) continue;
+        thread_sync_lock(job->state);
+        copy.progress[copy.progress_count] = job->progress;
+        thread_sync_unlock(job->state);
+        copy.progress[copy.progress_count++].sample_ms = clock_ms(context);
     }
     copy.active = context->active_count;
     copy.queue_running = context->enabled;
@@ -886,6 +935,9 @@ static void dispatch(downloader_t *context) {
             storage_failure(context, "Unable to allocate active download state.");
             break;
         }
+        job->progress.id = next->id;
+        job->progress.attempt = ++context->next_attempt;
+        job->progress.phase = DOWNLOAD_CHECKING;
         job->record.status = DB_ONGOING;
         free(job->record.error);
         job->record.error = file_string_copy("");
@@ -1260,6 +1312,7 @@ void downloader_snapshot_clear(downloader_snapshot_t *snapshot_output) {
     if (snapshot_output == NULL) return;
     for (size_t i = 0; i < snapshot_output->count; i++) db_record_clear(&snapshot_output->records[i]);
     free(snapshot_output->records);
+    free(snapshot_output->progress);
     memset(snapshot_output, 0, sizeof(*snapshot_output));
 }
 

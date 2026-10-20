@@ -38,6 +38,8 @@ typedef struct {
     int64_t end;
     int64_t expected;
     int64_t received;
+    net_progress_fn progress;
+    void *progress_argument;
     response_t response;
     int probe_stopped;
     int capture_url;
@@ -331,6 +333,8 @@ static size_t write_body(char *data, size_t size, size_t count, void *argument) 
         return 0;
     }
     request->received += (int64_t) length;
+    if (request->progress != NULL && request->kind != NET_PROBE)
+        request->progress(request->progress_argument, (int64_t) length);
     return length;
 }
 
@@ -498,9 +502,16 @@ int net_get_file_info(const char *url, net_file_info_t *info, net_error_t *error
 }
 
 int net_download_file(const char *url, FILE *output, net_error_t *error) {
+    return net_download_file_progress(url, output, NULL, NULL, error);
+}
+
+int net_download_file_progress(const char *url, FILE *output,
+                              net_progress_fn progress, void *argument, net_error_t *error) {
     request_t request = {0};
     request.kind = NET_FULL;
     request.output = output;
+    request.progress = progress;
+    request.progress_argument = argument;
     int result = perform_request(url, &request, error);
     free(request.response.etag);
     return result;
@@ -554,6 +565,13 @@ int net_get_resource_info(const char *url, net_resource_info_t *info, net_error_
 int net_download_range_guarded(const char *effective_url, const char *etag,
                                int64_t total_size, int64_t start, int64_t end,
                                FILE *output, net_error_t *error) {
+    return net_download_range_guarded_progress(effective_url, etag, total_size, start, end,
+                                               output, NULL, NULL, error);
+}
+
+int net_download_range_guarded_progress(const char *effective_url, const char *etag,
+    int64_t total_size, int64_t start, int64_t end, FILE *output,
+    net_progress_fn progress, void *argument, net_error_t *error) {
     size_t length = etag != NULL ? strlen(etag) : 0;
     if (length < 2 || etag[0] != '"' || etag[length - 1] != '"' ||
         total_size <= 0 || start < 0 || end < start || end >= total_size) {
@@ -571,6 +589,8 @@ int net_download_range_guarded(const char *effective_url, const char *etag,
     request.end = end;
     request.expected_etag = etag;
     request.expected_total = total_size;
+    request.progress = progress;
+    request.progress_argument = argument;
     int result = perform_request(effective_url, &request, error);
     free(request.response.etag);
     return result;

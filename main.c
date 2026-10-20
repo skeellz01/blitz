@@ -6,6 +6,16 @@
 
 #include "downloader.h"
 #include "console.h"
+#ifdef BLITZ_HAS_TUI
+#include "tui.h"
+#endif
+#ifdef _WIN32
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#else
+#include <unistd.h>
+#endif
 #ifdef BLITZ_CONSOLE_TESTING
 #include "tests/console_services.h"
 #endif
@@ -148,15 +158,24 @@ static int parse_id(const char *text, uint64_t *id) {
 
 int main(int argc, char **argv) {
     downloader_config_t config = {0};
+    int interface = 0; // 0 automatic, 1 TUI, 2 console.
     // Explicit paths are also useful when running isolated integration tests.
     for (int i = 1; i < argc; i++) {
         if (i + 1 < argc && strcmp(argv[i], "--data-dir") == 0) config.data_directory = argv[++i];
         else if (i + 1 < argc && strcmp(argv[i], "--downloads-dir") == 0) config.downloads_directory = argv[++i];
+        else if (strcmp(argv[i], "--tui") == 0 && interface == 0) interface = 1;
+        else if (strcmp(argv[i], "--console") == 0 && interface == 0) interface = 2;
         else {
-            fprintf(stderr, "Usage: blitz [--data-dir PATH] [--downloads-dir PATH]\n");
+            fprintf(stderr, "Usage: blitz [--tui | --console] [--data-dir PATH] [--downloads-dir PATH]\n");
             return EXIT_FAILURE;
         }
     }
+#ifndef BLITZ_HAS_TUI
+    if (interface == 1) {
+        fputs("This build has no Notcurses TUI. Rebuild with -DBLITZ_TUI=ON.\n", stderr);
+        return EXIT_FAILURE;
+    }
+#endif
     downloader_error_t error = {0};
     downloader_t *context = NULL;
 #ifdef BLITZ_CONSOLE_TESTING
@@ -171,6 +190,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", error.message);
         return EXIT_FAILURE;
     }
+#ifdef BLITZ_HAS_TUI
+    const char *term = getenv("TERM");
+    int terminal = isatty(fileno(stdin)) && isatty(fileno(stdout)) &&
+                   term != NULL && *term != 0 && strcmp(term, "dumb") != 0;
+    if (interface == 1 || (interface == 0 && terminal)) {
+        int result = terminal ? tui_run(context, &error) : -2;
+        if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires interactive stdin/stdout and a usable TERM.");
+        if (result != -2 || interface == 1) {
+            if (result != 0) fprintf(stderr, "%s\n", error.message);
+            puts("Finishing current requests and saving checkpoints...");
+            int closed = downloader_close(context, &error);
+            if (closed != 0) fprintf(stderr, "%s\n", error.message);
+            return result == 0 && closed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        fprintf(stderr, "TUI unavailable: %s. Using console.\n", error.message);
+    }
+#endif
     console_events.context = context;
     puts("Blitz: 3 active downloads, up to 10 workers per file.");
     puts("Saved work waits until you choose Start queue.");

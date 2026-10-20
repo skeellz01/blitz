@@ -1,0 +1,291 @@
+"""Optional real Notcurses PTY integration tests (POSIX + pyte).
+
+The fixture executable always uses fake OS actions and a controllable clock.
+No test opens files or issues real shutdown/restart requests.
+"""
+import codecs
+import csv
+import errno
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+import pyte
+sys.dont_write_bytecode = True
+from download_server import fixture
+
+
+class Terminal:
+    def __init__(self, executable, root, cols=120, rows=40, mode="--tui", term="xterm-256color", expected="B L I T Z"):
+        self.master, slave = pty.openpty()
+        self.cols, self.rows = cols, rows
+        self.screen = pyte.Screen(cols, rows)
+        self.stream = pyte.Stream(self.screen)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.raw = b""
+        self.query_tail = b""
+        self.before = termios.tcgetattr(slave)
+        self.slave = slave
+        self.resize(cols, rows, notify=False)
+        isolated_home = root / "home"
+        isolated_home.mkdir(parents=True, exist_ok=True)
+        environment = dict(os.environ, HOME=str(isolated_home),
+                           XDG_CONFIG_HOME=str(isolated_home / ".config"),
+                           XDG_DATA_HOME=str(isolated_home / ".local" / "share"),
+                           TERM=term, COLORTERM="truecolor", LANG="en_US.UTF-8",
+                           NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+
+        def setup():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        arguments = [executable] + ([mode] if mode else []) + ["--data-dir", str(root / "data"),
+                     "--downloads-dir", str(root / "Downloads-文件")]
+        self.process = subprocess.Popen(arguments,
+                                        stdin=slave, stdout=slave, stderr=slave,
+                                        preexec_fn=setup, env=environment)
+        self.wait(expected)
+
+    @property
+    def display(self):
+        return "\n".join(self.screen.display)
+
+    def pump(self, duration=.12):
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([self.master], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                continue
+            try:
+                data = os.read(self.master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            self.raw += data
+            queries = self.query_tail + data
+            # Answer terminal interrogation; the final primary DA is Notcurses'
+            # barrier. All drawing still comes from the real library/process.
+            for query, reply in ((b"\x1b[c", b"\x1b[?62;4;22c"),
+                                 (b"\x1b[6n", b"\x1b[1;1R"),
+                                 (b"\x1b[>c", b"\x1b[>0;370;0c")):
+                if query in queries and query not in self.query_tail:
+                    os.write(self.master, reply)
+            self.query_tail = data[-8:]
+            self.stream.feed(self.decoder.decode(data))
+
+    def wait(self, text, timeout=6):
+        print("Waiting:", text, flush=True)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.pump()
+            if text in self.display:
+                return
+            if self.process.poll() is not None:
+                break
+        raise AssertionError(f"Missing {text!r}:\n{self.display}\nProcess: {self.process.poll()}")
+
+    def send(self, text):
+        os.write(self.master, text.encode() if isinstance(text, str) else text)
+        self.pump()
+
+    def resize(self, cols, rows, notify=True):
+        self.cols, self.rows = cols, rows
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.screen.resize(rows, cols)
+        if notify:
+            os.kill(self.process.pid, signal.SIGWINCH)
+            self.pump()
+
+    def click(self, col, row):
+        self.send(f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m")
+
+    def snapshot(self, name):
+        destination = os.environ.get("BLITZ_TUI_SNAPSHOTS")
+        if not destination:
+            return
+        root = Path(destination)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / (name + ".txt")).write_text(self.display)
+        # Optional image output for visual QA; Pillow is not a test dependency.
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            font_path = "/System/Library/Fonts/Menlo.ttc" if sys.platform == "darwin" else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+            font = ImageFont.truetype(font_path, 16)
+            image = Image.new("RGB", (self.cols * 10 + 24, self.rows * 22 + 24), "#0b1120")
+            draw = ImageDraw.Draw(image)
+            for y in range(self.rows):
+                for x in range(self.cols):
+                    char = self.screen.buffer[y][x]
+                    if char.bg != "default":
+                        draw.rectangle((12+x*10,12+y*22,21+x*10,33+y*22), fill="#"+char.bg)
+                    if char.data:
+                        draw.text((12+x*10,12+y*22),char.data,font=font,fill="#"+char.fg if char.fg != "default" else "#e6edf7")
+            image.save(root / (name + ".png"))
+        except ImportError:
+            pass
+
+    def finish(self):
+        deadline = time.monotonic() + 10
+        while self.process.poll() is None and time.monotonic() < deadline:
+            self.pump()
+        assert self.process.poll() == 0, (self.process.poll(), self.display)
+        self.pump()
+        assert b"\x1b[?1049l" in self.raw, "alternate screen was not restored"
+
+    def close(self):
+        # Close terminal descriptors before waiting: macOS can retain a killed
+        # process in terminal teardown until its controller releases the PTY.
+        if self.process.poll() is None:
+            self.process.kill()
+        os.close(self.master)
+        os.close(self.slave)
+        self.process.wait(timeout=5)
+
+
+def test_ui(executable, root, state, base):
+    terminal = Terminal(executable, root)
+    try:
+        terminal.wait("Your next download starts here.")
+        terminal.snapshot("wide-empty")
+        assert "INSPECTOR" in terminal.display
+        terminal.send("n")
+        terminal.wait("NEW DOWNLOAD")
+        long_url = base + "/error/文件ϨϩϪϫϬ.zip?q=n,s,r,a&token=" + "x" * 180
+        terminal.send(long_url)
+        terminal.resize(70, 20)
+        terminal.wait("Resize to at least")
+        terminal.resize(80, 24)
+        terminal.wait("NEW DOWNLOAD")
+        terminal.send("\r")
+        terminal.wait("Download added")
+        assert "INSPECTOR" not in terminal.display
+        terminal.snapshot("compact-queued")
+        assert "QUEUE STOPPED" in terminal.display
+        terminal.click(9, 9)  # Active filter.
+        terminal.wait("No downloads in this view.")
+        terminal.send(b"\x1b[Z")  # Shift-Tab -> All.
+        terminal.wait("ϨϩϪϫϬ.zip")
+        terminal.send("\r")
+        terminal.wait("DOWNLOAD DETAILS")
+        terminal.send(b"\x1b[B\x1b[B\x1b[A\x1b")
+        terminal.wait("QUEUE STOPPED")
+        # All user text must remain inside the field; validation preserves it.
+        terminal.send("nnot-a-url\r")
+        terminal.wait("Enter one HTTP or HTTPS URL")
+        terminal.snapshot("url-validation")
+        terminal.send(b"\x1b")
+        terminal.send(",")
+        terminal.wait("SAVED DOWNLOAD DIRECTORY")
+        terminal.send(b"\x01\x0b")  # Reader Home + kill-to-end.
+        terminal.send("relative-path")
+        terminal.send(b"\t\t\t\r")
+        terminal.wait("absolute")
+        terminal.snapshot("settings-validation")
+        terminal.send(b"\x1b")
+        terminal.send("?")
+        terminal.wait("KEYBOARD & MOUSE")
+        terminal.snapshot("compact-help")
+        terminal.send(b"\x1b")
+        terminal.resize(120, 40)
+        terminal.send(",")
+        terminal.wait("SETTINGS")
+        terminal.send(b"\t\t\r\r\t\r")  # Cycle None -> Open -> Shutdown, save.
+        terminal.wait("Settings saved")
+        terminal.send("n" + base + "/gated/dashboard.zip")
+        terminal.click((120 - 86) // 2 + 26, (40 - 15) // 2 + 11)  # Add & Start.
+        terminal.wait("QUEUE RUNNING")
+        terminal.snapshot("wide-active")
+        terminal.send("a")
+        terminal.wait("Arm Shut down")
+        terminal.send(b"\t\r")
+        terminal.wait("This queue run has already failed")
+        terminal.send(b"\x1b")
+        state.gate("/gated/dashboard.zip").set()
+        # The earlier /error/ job fails and disarms this run. A new
+        # successful run is armed below so failure behavior is tested too.
+        terminal.wait("1 files", timeout=12)
+        terminal.send("n" + base + "/gated/power.zip\r")
+        terminal.wait("Download added")
+        terminal.send("a\t\r")
+        terminal.wait("ARMED FOR THIS RUN")
+        state.gate("/gated/power.zip").set()
+        terminal.wait("in 60s", timeout=12)
+        terminal.send("nhttps://example.invalid/typed-url")
+        terminal.wait("NEW DOWNLOAD")
+        terminal.snapshot("countdown-over-dialog")
+        terminal.send(b"\x1b[19~")  # F8 cancels while a reader is focused.
+        terminal.wait("Power action cancelled")
+        assert "typed-url" in terminal.display
+        terminal.send(b"\x1b")
+        assert not (root / "data" / "actions.log").exists()
+        terminal.send("n" + base + "/gated/exit.zip\r")
+        terminal.wait("Download added")
+        terminal.send("q")
+        terminal.wait("PAUSE & EXIT")
+        terminal.send("\r")  # Staying is the default.
+        assert terminal.process.poll() is None
+        terminal.send("q\t\r")
+        terminal.wait("Finishing current requests")
+        after = termios.tcgetattr(terminal.slave)
+        assert (after[3] & (termios.ECHO | termios.ICANON)) == (terminal.before[3] & (termios.ECHO | termios.ICANON))
+        state.gate("/gated/exit.zip").set()
+        terminal.finish()
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            rows = list(csv.DictReader(source))
+        assert rows[0]["url"] == long_url
+        assert len(rows) == 4 and rows[-1]["status"] == "paused"
+    except BaseException:
+        print(terminal.display, flush=True)
+        raise
+    finally:
+        terminal.close()
+
+
+def test_launch_modes(executable, root):
+    # Interactive automatic selection and explicit console both remain usable.
+    for name, mode, term, expected, exit_key in (
+        ("auto", None, "xterm-256color", "B L I T Z", "q"),
+        ("console", "--console", "xterm-256color", "Choice:", "5\n"),
+        ("fallback", None, "blitz-invalid-terminal", "Choice:", "5\n"),
+    ):
+        terminal = Terminal(executable, root / name, mode=mode, term=term, expected=expected)
+        try:
+            terminal.send(exit_key)
+            if name == "auto":
+                terminal.finish()
+            else:
+                deadline = time.monotonic() + 5
+                while terminal.process.poll() is None and time.monotonic() < deadline:
+                    terminal.pump()
+                assert terminal.process.poll() == 0
+                if name == "console":
+                    assert b"\x1b[?1049h" not in terminal.raw
+                elif b"\x1b[?1049h" in terminal.raw:
+                    assert b"\x1b[?1049l" in terminal.raw
+        finally:
+            terminal.close()
+
+
+def main():
+    executable = os.path.abspath(sys.argv[1])
+    with tempfile.TemporaryDirectory(prefix="blitz-tui-") as temporary:
+        test_launch_modes(executable, Path(temporary) / "launch")
+        with fixture() as (state, base):
+            test_ui(executable, Path(temporary), state, base)
+    print("Notcurses PTY layout, Unicode input, resize, mouse, settings and power cancellation passed.")
+
+
+if __name__ == "__main__":
+    main()

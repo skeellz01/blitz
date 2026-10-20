@@ -17,7 +17,7 @@ The speed improvement will depend on the server and your internet connection. Mu
 
 ## Current progress
 
-Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. The console menu can queue downloads, show history, resume failed or paused jobs, and pause safely when closing.
+Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. The Notcurses dashboard and console menu can queue downloads, show history, resume failed or paused jobs, and pause safely when closing. The dashboard adds live transfer progress, speed, ETA, keyboard/mouse navigation, and responsive detail panels.
 
 There are three active download slots. Each parallel download uses up to ten workers with equal contiguous shares: a 1024 MB file gives each worker about 102.4 MB. Shares differ by at most one byte when rounding is needed. Each worker requests its share in pieces of up to 4 MiB, saving completed pieces as recovery checkpoints. Three active downloads can therefore use up to thirty transfer workers.
 
@@ -25,7 +25,6 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 
 ## Planned
 
-- Add a Notcurses TUI and live progress display.
 - Add automatic retries and immediate request cancellation.
 - Validate Windows and Linux builds; current automated runs use macOS.
 - Add a browser extension to pass download links to Blitz.
@@ -35,6 +34,7 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 - C (C17)
 - CMake (currently requires 4.2 or newer)
 - libcurl 7.85 or newer, built with HTTP and HTTPS support
+- Notcurses 3 and pkg-config for the optional dashboard (`notcurses-core`; no multimedia APIs used)
 - Python 3 for the local-server network tests
 
 ## Building
@@ -57,6 +57,44 @@ To build just the application without Python or test targets, configure with `-D
 
 ## Running Blitz
 
+In an interactive terminal, Blitz opens its midnight-cyan dashboard automatically when Notcurses is available. Use at least **80 columns × 24 rows**; at **110 columns** the inspector appears beside the list. Smaller terminals show a resize notice while downloads keep running. No special font is required. Notcurses adapts colors to terminal capabilities; Unicode borders have ASCII equivalents.
+
+On macOS, install the dashboard dependency with `brew install notcurses pkg-config`, then configure and build:
+
+```sh
+cmake -S . -B build -DBLITZ_TUI=ON
+cmake --build build
+./build/blitz
+```
+
+On Linux, install your distribution's Notcurses development package and pkg-config. Windows dashboard builds require a compatible Notcurses 3 installation, such as MSYS2/UCRT with ConPTY; console-only MSVC builds remain available. Native Windows/Linux TUI behavior has not yet been validated.
+
+`BLITZ_TUI=AUTO` is the default: enable the dashboard when pkg-config finds `notcurses-core >= 3.0`, otherwise build the console. `ON` requires the dependency and reports a configuration error if it is missing; `OFF` builds without Notcurses. Set `PKG_CONFIG_PATH` when using a custom installation prefix.
+
+Use `--tui` to require the dashboard or `--console` to select the console explicitly. These flags are mutually exclusive and work with `--data-dir` and `--downloads-dir`. Redirected stdin/stdout automatically uses the console. Explicit `--tui` requires terminal stdin/stdout and a usable `TERM`; an automatic TUI initialization failure falls back to the console.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or j / k | Select a download |
+| Tab / Shift-Tab | Change filter |
+| Enter | Open scrollable download details |
+| n | Add a URL |
+| s | Start the queue |
+| r | Retry/resume the selected paused or failed job |
+| , | Edit settings |
+| a | Confirm arming the saved Shutdown/Restart action |
+| F8 | Cancel/disarm power actions, including inside dialogs |
+| ? | Show help |
+| q | Quit, confirming checkpointed exit when downloads are active |
+
+Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. Every launch still starts with the queue stopped.
+
+The All, Active, Waiting, Completed, and Failed filters preserve selection by job ID. Waiting includes queued and paused jobs in FIFO order. Live bytes include in-flight writes and may exceed saved checkpoint bytes; only durable checkpoints are used for recovery. Speed uses newly received bytes over a rolling three-second window, excluding recovered bytes. Unknown sizes show no percentage/ETA. Checking, downloading, assembling, and publishing are distinct phases; a completed status requires durable publication. Power countdowns remain visible above dialogs.
+
+Optional POSIX terminal integration tests require `pyte` (`python3 -m pip install pyte`) and can be enabled with `-DBLITZ_TUI_TERMINAL_TESTS=ON`. They run the actual Notcurses renderer in a PTY at wide/compact sizes, resize forms, exercise Unicode input and mouse events, and use **fake OS actions only**. To save rendered text snapshots, set `BLITZ_TUI_SNAPSHOTS=/absolute/output/path`; installing Pillow additionally enables PNG snapshots. The normal test suite does not require either Python package.
+
+### Console interface
+
 Run the built `blitz` executable and choose:
 
 1. **New download**: enter a URL. Blitz saves a job ID and reserves a filename in Downloads.
@@ -68,7 +106,7 @@ Run the built `blitz` executable and choose:
 7. **Arm power action for this queue run**: explicitly authorize the saved Shutdown/Restart preference for this run.
 8. **Cancel/disarm power action**: cancel an arm or countdown. You can also enter `:cancel` at any input prompt.
 
-The queue always starts stopped, including after reopening Blitz. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; there is no live terminal repaint yet.
+The queue always starts stopped, including after reopening Blitz. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; the console prints notices without repainting the download list.
 
 Confirmed exit stops new requests and waits for requests already in progress to finish. Completed pieces are saved and unfinished jobs become `paused`. A full-file request or publication already in progress finishes before exit. EOF also requests a checkpointed exit. After a forced termination, jobs left `ongoing` become `failed` with an interruption message; select Retry/resume to recover them.
 

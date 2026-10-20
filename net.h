@@ -55,6 +55,16 @@ int net_download_range_guarded(const char *effective_url, const char *etag,
                                int64_t total_size, int64_t start, int64_t end,
                                FILE *output, net_error_t *error);
 
+// Observers run on the request's worker after successful body writes. bytes is
+// the accepted delta, never probe/redirect data. Observers must not block or call
+// scheduler APIs; argument must remain alive until the request returns.
+typedef void (*net_progress_fn)(void *argument, int64_t bytes);
+int net_download_file_progress(const char *url, FILE *output,
+                              net_progress_fn progress, void *argument, net_error_t *error);
+int net_download_range_guarded_progress(const char *effective_url, const char *etag,
+    int64_t total_size, int64_t start, int64_t end, FILE *output,
+    net_progress_fn progress, void *argument, net_error_t *error);
+
 // Requests are blocking and safe to run on separate pool workers. They support
 // HTTP/HTTPS, follow up to five redirects, and verify HTTPS certificates. The
 // caller must keep the URL and output alive until the request returns.

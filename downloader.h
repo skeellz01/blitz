@@ -25,7 +25,22 @@ typedef struct {
     int64_t checkpoint_size;
 } downloader_config_t;
 
+typedef enum {
+    DOWNLOAD_CHECKING, DOWNLOAD_TRANSFERRING, DOWNLOAD_ASSEMBLING, DOWNLOAD_PUBLISHING
+} downloader_phase_t;
+
+// Volatile telemetry is separate from durable completed_bytes in history.
+// attempt uniquely identifies one dispatch within a context, including retries.
 typedef struct {
+    uint64_t id, attempt, sample_ms;
+    downloader_phase_t phase;
+    int64_t live_bytes, received_bytes;
+    unsigned workers;
+} downloader_progress_t;
+
+typedef struct {
+    downloader_progress_t *progress;
+    size_t progress_count;
     db_record_t *records;
     size_t count;
     size_t active;

@@ -61,7 +61,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            self.wfile.write(body)
+            if len(body) > 1 and self.path.startswith(("/slow/", "/unknown/slow-")):
+                for offset in range(0, len(body), 4096):
+                    self.wfile.write(body[offset:offset + 4096])
+                    self.wfile.flush()
+                    time.sleep(0.008)
+            else:
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
@@ -369,7 +375,7 @@ def main():
     environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
     with tempfile.TemporaryDirectory(prefix="blitz-downloader-") as temporary:
         root = Path(temporary)
-        for mode in ("basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
+        for mode in ("progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
                      "action-directories", "power-success", "power-cancel", "action-failure", "action-storage", "settings-failure", "pending-power-cancel", "power-pause"):
             with fixture() as (_, base):
                 subprocess.run([executable, mode, base, str(root / mode)],
