@@ -1,5 +1,7 @@
 """Exercise scheduling, durable checkpoints, process death, and the console UI."""
 
+import base64
+import hashlib
 import collections
 import contextlib
 import csv
@@ -16,7 +18,7 @@ from pathlib import Path
 PIECE = 65536
 SIZE = 10 * 3 * PIECE + 7
 DATA = {version: (bytes((i + (version - 1) * 17) % 256 for i in range(256)) *
-                  ((SIZE + 255) // 256))[:SIZE] for version in (1, 2)}
+                  ((SIZE + 255) // 256))[:SIZE] for version in (1, 2, 3)}
 STARTS = set()
 position = 0
 for index in range(10):
@@ -33,6 +35,7 @@ class State:
         self.order = []
         self.gates = {}
         self.failed = set()
+        self.range_disabled = set()
         self.held = collections.Counter()
         self.max_jobs = 0
         self.max_ranges = 0
@@ -55,13 +58,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def reply(self, code, headers, body=b""):
         try:
+            trailer = len(body) > 1 and self.path.startswith("/unknown/trailer-digest")
             self.send_response(code)
+            if trailer:
+                headers = [(key, value) for key, value in headers if key.lower() != "content-length"]
+                headers += [("Transfer-Encoding", "chunked"), ("Trailer", "Repr-Digest")]
             for key, value in headers:
                 self.send_header(key, str(value))
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            if len(body) > 1 and self.path.startswith(("/slow/", "/unknown/slow-")):
+            if trailer:
+                for offset in range(0, len(body), 16384):
+                    chunk = body[offset:offset + 16384]
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                digest = bytes(32) if "wrong" in self.path else hashlib.sha256(body).digest()
+                self.wfile.write(b"0\r\nRepr-Digest: sha-256=:" + base64.b64encode(digest) + b":\r\n\r\n")
+            elif len(body) > 1 and self.path.startswith(("/slow/", "/unknown/slow-")):
                 for offset in range(0, len(body), 4096):
                     self.wfile.write(body[offset:offset + 4096])
                     self.wfile.flush()
@@ -90,9 +103,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/clear-failure/"):
             with state.lock:
                 state.failed.discard(path[len("/clear-failure"):])
+        elif path.startswith("/disable-ranges/"):
+            with state.lock:
+                state.range_disabled.add(path[len("/disable-ranges"):])
         elif path.startswith("/change/"):
             with state.lock:
-                state.versions[path[len("/change"):]] = 2
+                state.versions[path[len("/change"):]] += 1
         elif path.startswith("/release-after/"):
             gate = state.gate(path[len("/release-after"):])
             timer = threading.Timer(0.4, gate.set)
@@ -113,6 +129,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/control/"):
             self.control(self.path[len("/control"):])
+            return
+        if self.path == "/mutable-link":
+            with self.server.state.lock:
+                version = self.server.state.versions[self.path]
+            target = "/pause/fl-studio-21.6.dmg" if version == 1 else "/normal/fl-studio-21.9.dmg"
+            self.reply(302, [("Location", target), ("Content-Length", 0)])
             return
         filename_redirects = {"/short-zip": "/normal/resolved.zip", "/short-dmg": "/normal/installer.dmg",
                               "/explicit.zip": "/normal/other.bin", "/short-collision": "/normal/collision.zip",
@@ -147,9 +169,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         tag = f'"v{version}"'
         headers = []
+        if ("digest" in route or route.startswith("/mirror/")) and "trailer-digest" not in route:
+            digest = hashlib.sha256(DATA[version]).digest()
+            if "bad-digest" in route:
+                digest = bytes(32)
+            encoded = base64.b64encode(digest).decode()
+            if "malformed-digest" in route:
+                encoded = "bad"
+            name = "Content-Digest" if "partial-digest" in route else "Repr-Digest"
+            headers.append((name, f"sha-256=:{encoded}:"))
+            if "conflict-digest" in route:
+                headers.append((name, "sha-256=:" + base64.b64encode(bytes(32)).decode() + ":"))
         if not route.startswith("/noetag/"):
             headers.append(("ETag", "W/" + tag if route.startswith("/weak/") else tag))
-        ranged = match is not None and not route.startswith(("/ignore/", "/unknown/"))
+        with state.lock:
+            ranges_enabled = route not in state.range_disabled
+        ranged = match is not None and ranges_enabled and not route.startswith(("/ignore/", "/unknown/"))
         if self.headers.get("If-Range") not in (None, tag):
             ranged = False
         if route == "/ignore/close.bin" and not probe:
@@ -369,13 +404,63 @@ def test_console_actions(executable, root, environment):
         assert (data / "actions.log").read_text().splitlines() == ["2 power"]
 
 
+def test_console_recovery(executable, helper, root, environment):
+    with fixture() as (state, base):
+        subprocess.run([helper, "prepare-recovery", base, str(root)], check=True, env=environment, timeout=25)
+        with state.lock:
+            state.versions["/pause/ui-source.bin"] = 2
+        process = subprocess.Popen([executable, "--console", "--data-dir", str(root / "data"),
+                                    "--downloads-dir", str(root / "Downloads-文件")],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment)
+        output = bytearray()
+
+        def read_output():
+            while True:
+                byte = process.stdout.read(1)
+                if not byte:
+                    break
+                output.extend(byte)
+
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+
+        def send(text):
+            process.stdin.write(text.encode())
+            process.stdin.flush()
+
+        try:
+            send("3\n1\n4\n")
+            wait_for(lambda: b"needs attention" in output, "source-change console notice")
+            send("3\n1\n4\n")
+            wait_for(lambda: b"Keep for later [default]" in output, "console recovery menu")
+            send("3\n1\n3\n")
+            wait_for(lambda: b"Download canceled. History and parts kept." in output, "console retained cancellation")
+            assert (root / "data" / "partials" / "1" / "1").is_dir()
+            send("3\n1\n2\ny\n")
+            wait_for(lambda: b"Download #1 completed" in output, "explicit restart completion")
+            send("5\n")
+            assert process.wait(timeout=10) == 0
+            reader.join(timeout=5)
+            with (root / "data" / "downloads.csv").open(newline="") as source:
+                saved = next(csv.DictReader(source))
+            assert saved["generation"] == "2" and saved["status"] == "completed"
+            assert Path(saved["destination"]).read_bytes() == DATA[2]
+            assert not (root / "data" / "actions.log").exists()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdin.close()
+            process.stdout.close()
+
+
 def main():
     executable, console, action_console = map(os.path.abspath, sys.argv[1:])
     environment = os.environ.copy()
     environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
     with tempfile.TemporaryDirectory(prefix="blitz-downloader-") as temporary:
         root = Path(temporary)
-        for mode in ("progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
+        for mode in ("range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
                      "action-directories", "power-success", "power-cancel", "action-failure", "action-storage", "settings-failure", "pending-power-cancel", "power-pause"):
             with fixture() as (_, base):
                 subprocess.run([executable, mode, base, str(root / mode)],
@@ -383,6 +468,7 @@ def main():
         test_crash(executable, root / "crash", environment)
         test_console(console, root / "console", environment)
         test_console_actions(action_console, root / "console-actions", environment)
+        test_console_recovery(action_console, executable, root / "console-recovery", environment)
     print("Persistent downloader and console integration tests passed.")
 
 

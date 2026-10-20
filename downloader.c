@@ -6,6 +6,7 @@
 #include "file.h"
 #include "net.h"
 #include "thread.h"
+#include "hash.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -16,7 +17,7 @@
 typedef struct active_job active_job_t;
 typedef enum {
     COMMAND_ADD, COMMAND_RESUME, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
-    COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ARM, COMMAND_DISARM, COMMAND_NOTICE,
+    COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ARM, COMMAND_DISARM, COMMAND_NOTICE, COMMAND_RESOLVE,
     EVENT_ACTION_BEGIN, EVENT_ACTION,
     EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_FINISHED
 } message_kind_t;
@@ -42,6 +43,7 @@ typedef struct message {
     char *override;
     downloader_notice_t *notice;
     action_job_t *action_job;
+    const downloader_recovery_request_t *recovery_request;
 } message_t;
 
 struct downloader {
@@ -138,6 +140,7 @@ struct active_job {
     thread_sync_t *state;
     int paused;
     int failed;
+    int identity_changed; // Workers set this under state; the coordinator records the issue.
     char failure[256];
     char *directory;
     downloader_progress_t progress; // Protected by state.
@@ -173,6 +176,49 @@ static void job_failure(active_job_t *job, const char *message) {
     if (!job->failed) snprintf(job->failure, sizeof(job->failure), "%s", message);
     job->failed = 1;
     thread_sync_unlock(job->state);
+}
+
+static const char* text_or_empty(const char *value) { return value != NULL ? value : ""; }
+
+static int set_candidate(db_record_t *record, const char *url, const net_resource_info_t *info) {
+    char *original = file_string_copy(url);
+    char *effective = file_string_copy(info != NULL ? info->effective_url : "");
+    char *etag = file_string_copy(info != NULL ? info->etag : "");
+    if (original == NULL || effective == NULL || etag == NULL) {
+        free(original); free(effective); free(etag); return -1;
+    }
+    free(record->candidate_url); free(record->candidate_effective_url); free(record->candidate_etag);
+    record->candidate_url = original; record->candidate_effective_url = effective; record->candidate_etag = etag;
+    record->candidate_size = info != NULL ? info->file.size : -1;
+    record->candidate_ranges = info != NULL ? info->file.supports_ranges : 0;
+    snprintf(record->candidate_sha256, 65, "%s", info != NULL ? info->sha256 : "");
+    return 0;
+}
+
+static void clear_recovery(db_record_t *record) {
+    free(record->candidate_url); free(record->candidate_effective_url); free(record->candidate_etag);
+    record->candidate_url = record->candidate_effective_url = record->candidate_etag = NULL;
+    record->candidate_sha256[0] = 0; record->candidate_size = -1; record->candidate_ranges = 0;
+    record->issue = DB_ISSUE_NONE; record->recovery = DB_RECOVERY_NONE;
+}
+
+static void job_attention(active_job_t *job, db_issue_t issue, const char *url,
+                           const net_resource_info_t *info, const char *message) {
+    if (job->record.issue_revision == UINT64_MAX || set_candidate(&job->record, url, info) != 0) {
+        job_failure(job, "Unable to save file-change recovery information."); return;
+    }
+    job->record.issue = issue; job->record.recovery = DB_RECOVERY_NONE;
+    job->record.issue_revision++;
+    job_failure(job, message);
+}
+
+static void network_failure(active_job_t *job, const net_error_t *error) {
+    if (error->kind == NET_ERROR_SOURCE_CHANGED) {
+        thread_sync_lock(job->state);
+        job->identity_changed = 1;
+        thread_sync_unlock(job->state);
+    }
+    job_failure(job, error->message);
 }
 
 static void transfer_progress(void *argument, int64_t bytes) {
@@ -341,6 +387,9 @@ static int event(active_job_t *job, message_kind_t kind, int64_t bytes, int outc
     message.outcome = outcome;
     int result = send_message(job->context, &message);
     if (result != 0) job_failure(job, message.error);
+    if (result == 0 && message.destination != NULL) {
+        free(job->record.destination); job->record.destination = message.destination;
+    }
     return result;
 }
 
@@ -363,13 +412,38 @@ static char* temporary_path(const char *path) {
     return temporary;
 }
 
-static int valid_part(const char *path, int64_t expected, file_error_t *error) {
+static int valid_part(active_job_t *job, const char *path, int64_t start, int64_t expected,
+                       file_error_t *error) {
     int64_t length;
     int result = file_size(path, &length, error);
     if (result == 1) return 0;
     if (result < 0) return -1;
-    if (length == expected) return 1;
-    return file_remove(path, error) == 0 ? 0 : -1;
+    if (length != expected) return 0;
+    char local[65];
+    result = hash_checkpoint_check(path, start, start + expected - 1, local, error);
+    if (result != 0) return result;
+    // A legacy piece (or a crash before its sidecar commit) has no historical
+    // checksum. Verify its bytes against the confirmed version before trusting
+    // it; hashing the current local bytes alone would bless existing corruption.
+    FILE *remote = tmpfile();
+    if (remote == NULL) {
+        if (error != NULL) snprintf(error->message, sizeof(error->message), "Unable to create a checkpoint verification stream.");
+        return -1;
+    }
+    net_error_t network = {0};
+    result = net_download_range_guarded(job->record.effective_url, job->record.etag,
+        job->record.total_size, start, start + expected - 1, remote, &network);
+    if (result != 0) { network_failure(job, &network); fclose(remote); return -1; }
+    char original[65];
+    if (fseek(remote, 0, SEEK_SET) != 0 || hash_sha256_stream(remote, original, error) != 0 ||
+        hash_sha256_file(path, local, error) != 0) result = -1;
+    else if (strcmp(local, original)) result = 0;
+    else result = hash_checkpoint_save(path, start, start + expected - 1, local, error) == 0 ? 1 : -1;
+    if (fclose(remote) != 0 && result >= 0) {
+        if (error != NULL) snprintf(error->message, sizeof(error->message), "Unable to close a checkpoint verification stream.");
+        result = -1;
+    }
+    return result;
 }
 
 // Completed names are only created after the bytes have been validated, synced,
@@ -388,7 +462,7 @@ static int scan_parts(active_job_t *job, int64_t *completed) {
             if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
             char *path = piece_path(job, start, start + length - 1);
             if (path == NULL) { job_failure(job, "Unable to allocate checkpoint path."); return -1; }
-            int found = valid_part(path, length, &error);
+            int found = valid_part(job, path, start, length, &error);
             free(path);
             if (found < 0) { job_failure(job, error.message); return -1; }
             if (found) *completed += length;
@@ -420,7 +494,7 @@ static void download_share(void *argument) {
             job_failure(job, "Unable to allocate checkpoint path.");
             return;
         }
-        int found = valid_part(path, length, &file_error);
+        int found = valid_part(job, path, start, length, &file_error);
         if (found < 0) job_failure(job, file_error.message);
         if (found == 0) {
             FILE *output = file_open(temporary, "wb", &file_error);
@@ -430,7 +504,7 @@ static void download_share(void *argument) {
                 result = net_download_range_guarded_progress(job->record.effective_url, job->record.etag,
                     job->record.total_size, start, start + length - 1, output,
                     transfer_progress, job, &net_error);
-                if (result != 0) job_failure(job, net_error.message);
+                if (result != 0) network_failure(job, &net_error);
                 if (result == 0 && file_sync(output, &file_error) != 0) {
                     result = -1;
                     job_failure(job, file_error.message);
@@ -439,6 +513,12 @@ static void download_share(void *argument) {
                 if (result == 0 && file_replace(temporary, path, &file_error) != 0) {
                     result = -1;
                     job_failure(job, file_error.message);
+                }
+                // Data and checksum both reach disk before CSV progress moves.
+                // Each worker owns a disjoint range and therefore its sidecar.
+                char digest[65];
+                if (result == 0 && hash_checkpoint_save(path, start, start + length - 1, digest, &file_error) != 0) {
+                    result = -1; job_failure(job, file_error.message);
                 }
                 if (result == 0) event(job, EVENT_CHECKPOINT, length, 0);
             }
@@ -472,7 +552,7 @@ static int assemble(active_job_t *job, const char *ready) {
             char *path = piece_path(job, start, start + length - 1);
             int64_t actual;
             if (path == NULL || file_size(path, &actual, &error) != 0 || actual != length ||
-                file_append(output, path, &error) != 0) result = -1;
+                hash_checkpoint_append(output, path, start, start + length - 1, &error) != 0) result = -1;
             free(path);
             assembled += length;
             start += length;
@@ -499,12 +579,24 @@ static int full_download(active_job_t *job, const char *ready) {
     }
     // One full request is safe even without a validator. Its actual size becomes
     // authoritative if the metadata probe was unknown or changed in the meantime.
-    int result = net_download_file_progress(job->record.url, output, transfer_progress, job, &net_error);
-    if (result != 0) job_failure(job, net_error.message);
+    char server_sha256[65] = {0};
+    int result = net_download_file_checked(job->record.effective_url, job->record.etag,
+        job->record.total_size, job->record.expected_sha256, output, transfer_progress, job, server_sha256, &net_error);
+    if (result != 0) network_failure(job, &net_error);
     if (result == 0 && file_sync(output, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
     if (fclose(output) != 0) { result = -1; job_failure(job, "Unable to close downloaded file."); }
     int64_t size = 0;
     if (result == 0 && file_size(temporary, &size, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
+    if (result == 0 && job->record.total_size >= 0 && size != job->record.total_size) {
+        thread_sync_lock(job->state); job->identity_changed = 1; thread_sync_unlock(job->state);
+        job_failure(job, "The full-file response size changed after probing."); result = -1;
+    }
+    if (result == 0 && *server_sha256) {
+        if (*job->record.expected_sha256 && strcmp(job->record.expected_sha256, server_sha256)) {
+            thread_sync_lock(job->state); job->identity_changed = 1; thread_sync_unlock(job->state);
+            job_failure(job, "The server's whole-file checksum changed during transfer."); result = -1;
+        } else memcpy(job->record.expected_sha256, server_sha256, 65);
+    }
     if (result == 0) {
         job->record.total_size = size;
         job->record.completed_bytes = size;
@@ -600,36 +692,64 @@ static int publish(active_job_t *job, const char *ready) {
     }
 }
 
+static int candidate_matches(const db_record_t *record, const net_resource_info_t *info) {
+    return record->candidate_size == info->file.size && record->candidate_ranges == info->file.supports_ranges &&
+        strcmp(text_or_empty(record->candidate_effective_url), info->effective_url) == 0 &&
+        strcmp(text_or_empty(record->candidate_etag), info->etag) == 0 &&
+        strcmp(record->candidate_sha256, info->sha256) == 0;
+}
+
 static int prepare_job(active_job_t *job) {
     net_resource_info_t info = {0};
     net_error_t net_error = {0};
-    if (net_get_resource_info(job->record.url, &info, &net_error) != 0) {
-        job_failure(job, net_error.message);
-        return -1;
+    const char *source = job->record.recovery != DB_RECOVERY_NONE ? job->record.candidate_url : job->record.url;
+    if (source == NULL || net_get_resource_info(source, &info, &net_error) != 0) {
+        job_failure(job, net_error.message); return -1;
     }
     int parallel = info.file.size > 0 && info.file.supports_ranges && info.etag[0] == '"';
-    int reuse = parallel && job->record.generation != 0 && job->record.checkpoint_size > 0 &&
-        job->record.total_size == info.file.size && strcmp(job->record.etag, info.etag) == 0 &&
-        strcmp(job->record.effective_url, info.effective_url) == 0;
+    int same_digest = *job->record.expected_sha256 && *info.sha256 &&
+        strcmp(job->record.expected_sha256, info.sha256) == 0 && job->record.total_size == info.file.size;
+    int conflicting_digest = *job->record.expected_sha256 && *info.sha256 &&
+        strcmp(job->record.expected_sha256, info.sha256) != 0;
+    // ETags identify a version at one resource; two unrelated URLs may use the
+    // same tag. Only a whole-file digest can bridge those different resources.
+    int same_resource = *job->record.etag && strcmp(job->record.etag, info.etag) == 0 &&
+        strcmp(job->record.effective_url, info.effective_url) == 0 && job->record.total_size == info.file.size;
+    int proven = !conflicting_digest && (same_resource || same_digest);
+    int restart = job->record.recovery == DB_RECOVERY_RESTART;
+    if ((restart && !candidate_matches(&job->record, &info)) ||
+        (!restart && job->record.generation != 0 && (!proven ||
+         ((job->record.checkpoint_size > 0 || job->record.recovery == DB_RECOVERY_REPLACE) && !parallel)))) {
+        int changed_version = *job->record.etag && *info.etag &&
+            strcmp(job->record.effective_url, info.effective_url) == 0 && strcmp(job->record.etag, info.etag);
+        int changed_size = job->record.total_size >= 0 && info.file.size >= 0 && job->record.total_size != info.file.size;
+        db_issue_t reason = conflicting_digest || changed_version || changed_size ?
+            DB_ISSUE_SOURCE_CHANGED : DB_ISSUE_IDENTITY_UNVERIFIABLE;
+        job_attention(job, reason, source, &info, restart ? "The file changed again. Review the current source before restarting." :
+            reason == DB_ISSUE_SOURCE_CHANGED ? "The link serves a different file. Original parts are preserved." :
+            "Cannot verify the original file at this link. Parts are preserved.");
+        net_resource_info_clear(&info); return -1;
+    }
+    int reuse = !restart && proven && parallel && job->record.generation != 0 && job->record.checkpoint_size > 0;
     uint64_t old_generation = job->record.generation;
     if (!reuse && old_generation == UINT64_MAX) {
-        net_resource_info_clear(&info);
-        job_failure(job, "Download generations are exhausted.");
-        return -1;
+        net_resource_info_clear(&info); job_failure(job, "Download generations are exhausted."); return -1;
     }
+    char *url = file_string_copy(source);
+    if (url == NULL) { net_resource_info_clear(&info); job_failure(job, "Unable to copy the selected source."); return -1; }
+    free(job->record.url); job->record.url = url;
     if (!reuse) job->record.generation++;
     job->record.total_size = info.file.size;
     if (!reuse) {
-        job->record.worker_count = parallel ? (unsigned) (info.file.size < 10 ? info.file.size : 10) : 1;
+        job->record.worker_count = parallel ? (unsigned)(info.file.size < 10 ? info.file.size : 10) : 1;
         job->record.checkpoint_size = parallel ? job->context->checkpoint_size : 0;
-    }
-    free(job->record.effective_url);
-    free(job->record.etag);
-    job->record.effective_url = info.effective_url;
-    job->record.etag = info.etag;
-    info.effective_url = NULL;
-    info.etag = NULL;
-    net_resource_info_clear(&info);
+        snprintf(job->record.expected_sha256, 65, "%s", info.sha256);
+    } else if (*info.sha256) snprintf(job->record.expected_sha256, 65, "%s", info.sha256);
+    job->record.actual_sha256[0] = 0;
+    free(job->record.effective_url); free(job->record.etag);
+    job->record.effective_url = info.effective_url; job->record.etag = info.etag;
+    info.effective_url = info.etag = NULL; net_resource_info_clear(&info);
+    clear_recovery(&job->record);
     job->record.completed_bytes = 0;
     free(job->directory);
     job->directory = generation_directory(job->context, job->record.id, job->record.generation);
@@ -639,14 +759,13 @@ static int prepare_job(active_job_t *job) {
     if (reuse && scan_parts(job, &job->record.completed_bytes) != 0) return -1;
     thread_sync_lock(job->state);
     job->recovered_bytes = job->record.completed_bytes;
-    job->progress.live_bytes = job->recovered_bytes;
-    job->progress.workers = job->record.worker_count;
+    job->progress.live_bytes = job->recovered_bytes; job->progress.workers = job->record.worker_count;
     thread_sync_unlock(job->state);
-    if (event(job, EVENT_PLAN, 0, 0) != 0) return -1;
+    // Commit the accepted identity and generation before any superseded data is
+    // removed. If saving fails, the original record and its parts stay intact.
+    if (event(job, EVENT_PLAN, 0, restart) != 0) return -1;
+    if (!restart && resolve_destination_name(job) != 0) return -1;
     transfer_phase(job, DOWNLOAD_TRANSFERRING);
-    if (resolve_destination_name(job) != 0) return -1;
-    // Commit the new generation first. A crash during cleanup cannot associate
-    // old bytes with the new validator, even if cleanup is only partly complete.
     if (!reuse && old_generation != 0) {
         char *old = generation_directory(job->context, job->record.id, old_generation);
         if (old != NULL) file_remove_tree(old, NULL);
@@ -660,12 +779,16 @@ static void coordinate_download(void *argument) {
     file_error_t error = {0};
     char *ready = NULL;
     int recovered = 0;
-    if (job->record.generation != 0) {
+    if (job->record.generation != 0 && job->record.issue == DB_ISSUE_NONE && job->record.recovery == DB_RECOVERY_NONE) {
         job->directory = generation_directory(job->context, job->record.id, job->record.generation);
         ready = job->directory != NULL ? file_join(job->directory, "ready.bin") : NULL;
         int64_t size;
         int found = ready != NULL ? file_size(ready, &size, &error) : -1;
-        if (found == 0 && job->record.total_size >= 0 && size == job->record.total_size) recovered = 1;
+        if (found == 0 && job->record.total_size >= 0 && size == job->record.total_size) {
+            int checked = hash_checkpoint_check(ready, 0, size - 1, job->record.actual_sha256, &error);
+            if (checked == 1) recovered = 1;
+            else if (checked < 0) job_failure(job, error.message);
+        }
         else if (found < 0) job_failure(job, error.message[0] != '\0' ? error.message : "Unable to inspect ready file.");
     }
     if (!recovered && !job_stopped(job) && prepare_job(job) == 0) {
@@ -693,6 +816,30 @@ static void coordinate_download(void *argument) {
             }
         }
     }
+    if (recovered) {
+        char digest[65];
+        if (hash_checkpoint_save(ready, 0, job->record.total_size - 1, digest, &error) != 0)
+            { job_failure(job, error.message); recovered = 0; }
+        else {
+            memcpy(job->record.actual_sha256, digest, 65);
+            if (*job->record.expected_sha256 && strcmp(digest, job->record.expected_sha256)) {
+                net_resource_info_t current = {0}; net_error_t detail = {0};
+                int probed = net_get_resource_info(job->record.url, &current, &detail) == 0;
+                job_attention(job, DB_ISSUE_CHECKSUM_MISMATCH, job->record.url, probed ? &current : NULL,
+                    "SHA-256 mismatch. The downloaded file has not been published.");
+                net_resource_info_clear(&current); recovered = 0;
+            }
+        }
+    }
+    // Workers never mutate shared metadata. Once they have joined, probe the
+    // new version for the recovery dialog and preserve the original identity.
+    if (job->identity_changed) {
+        net_resource_info_t current = {0}; net_error_t detail = {0};
+        int probed = net_get_resource_info(job->record.url, &current, &detail) == 0;
+        job_attention(job, DB_ISSUE_SOURCE_CHANGED, job->record.url, probed ? &current : NULL,
+            "The file changed during transfer. Original parts are preserved.");
+        net_resource_info_clear(&current); recovered = 0;
+    }
     int outcome;
     if (recovered) {
         thread_sync_lock(job->state);
@@ -703,7 +850,7 @@ static void coordinate_download(void *argument) {
     }
     else {
         thread_sync_lock(job->state);
-        outcome = job->failed ? -1 : 1;
+        outcome = job->record.issue != DB_ISSUE_NONE ? 2 : job->failed ? -1 : 1;
         thread_sync_unlock(job->state);
     }
     int committed = event(job, EVENT_FINISHED, 0, outcome);
@@ -853,6 +1000,25 @@ static int handle_event(downloader_t *context, message_t *message) {
             snprintf(message->error, 256, "Unable to copy checkpoint plan.");
             result = -1;
         }
+        if (result == 0 && message->outcome != 0) {
+            // Restart adopts the new filename in the same durable snapshot as
+            // its new generation. A crash cannot leave new bytes under an old
+            // version's reserved name.
+            char *directory = file_parent(record.destination);
+            char *destination = directory != NULL ? reserve_destination(context, record.effective_url,
+                record.effective_url, directory, record.id, message->error) : NULL;
+            free(directory);
+            if (destination == NULL) {
+                if (!*message->error) snprintf(message->error, 256, "Unable to reserve the new filename.");
+                result = -1;
+            } else {
+                free(record.destination); record.destination = destination;
+                message->destination = file_string_copy(destination);
+                if (message->destination == NULL) {
+                    snprintf(message->error, 256, "Unable to copy the new filename."); result = -1;
+                }
+            }
+        }
     } else if (message->kind == EVENT_CHECKPOINT) {
         if (message->bytes <= 0 || record.total_size < 0 || message->bytes > record.total_size - record.completed_bytes) {
             snprintf(message->error, 256, "Checkpoint progress is inconsistent.");
@@ -872,7 +1038,18 @@ static int handle_event(downloader_t *context, message_t *message) {
             if (message->destination == NULL) { snprintf(message->error, 256, "Unable to copy destination."); result = -1; }
         }
     } else {
-        record.status = message->outcome == 0 ? DB_COMPLETED : message->outcome == 1 ? DB_PAUSED : DB_FAILED;
+        record.status = message->outcome == 0 ? DB_COMPLETED : message->outcome == 1 ? DB_PAUSED :
+                        message->outcome == 2 ? DB_NEEDS_ATTENTION : DB_FAILED;
+        if (message->outcome == 2) {
+            net_resource_info_t candidate = {.file = {job->record.candidate_size, job->record.candidate_ranges},
+                .effective_url = (char *)text_or_empty(job->record.candidate_effective_url),
+                .etag = (char *)text_or_empty(job->record.candidate_etag)};
+            memcpy(candidate.sha256, job->record.candidate_sha256, 65);
+            if (set_candidate(&record, text_or_empty(job->record.candidate_url), &candidate) != 0) result = -1;
+            record.issue = job->record.issue; record.issue_revision = job->record.issue_revision;
+            record.recovery = DB_RECOVERY_NONE;
+        }
+        memcpy(record.actual_sha256, job->record.actual_sha256, 65);
         free(record.error);
         thread_sync_lock(job->state);
         record.error = file_string_copy(message->outcome == 0 ? "" : message->outcome == 1 ?
@@ -888,6 +1065,8 @@ static int handle_event(downloader_t *context, message_t *message) {
     else if (context->fatal[0] != '\0') { snprintf(message->error, 256, "%s", context->fatal); result = -1; }
     if (result != 0 && message->kind == EVENT_PLAN) storage_failure(context, message->error);
     if (message->kind == EVENT_FINISHED) {
+        if (result == 0 && message->outcome == 2)
+            notify(context, DOWNLOAD_NOTICE_NEEDS_ATTENTION, record.id, SETTINGS_ACTION_NONE, record.error);
         if (result == 0 && message->outcome == 0) {
             context->run_completed++;
             notify(context, DOWNLOAD_NOTICE_COMPLETED, record.id, SETTINGS_ACTION_NONE, record.destination);
@@ -999,6 +1178,49 @@ static int update_settings(downloader_t *context, const settings_t *settings, ch
     return 0;
 }
 
+static int resolve_issue(downloader_t *context, const downloader_recovery_request_t *request, char *error) {
+    db_record_t record = {0};
+    int result = copy_for_id(context, request->id, &record, error);
+    if (result != 0) return result;
+    if ((record.status != DB_NEEDS_ATTENTION && record.status != DB_CANCELED && record.status != DB_FAILED) ||
+        record.issue == DB_ISSUE_NONE || record.issue_revision != request->issue_revision) {
+        snprintf(error, 256, "This recovery decision is out of date. Review the current download issue."); result = -1;
+    } else if (request->choice == DOWNLOAD_RECOVERY_CANCEL) {
+        if (record.issue_revision == UINT64_MAX) {
+            snprintf(error, 256, "Recovery revisions are exhausted."); result = -1;
+        } else {
+            record.status = DB_CANCELED; record.recovery = DB_RECOVERY_NONE;
+            record.issue_revision++;
+        }
+    } else if (request->choice == DOWNLOAD_RECOVERY_REPLACE &&
+        (request->replacement_url == NULL ||
+        (strncmp(request->replacement_url, "https://", 8) && strncmp(request->replacement_url, "http://", 7)) || strpbrk(request->replacement_url, " \t\r\n"))) {
+        snprintf(error, 256, "Enter an HTTP or HTTPS replacement link."); result = -1;
+    } else if (request->choice == DOWNLOAD_RECOVERY_RESTART &&
+        (!*text_or_empty(record.candidate_url) || !*text_or_empty(record.candidate_effective_url))) {
+        snprintf(error, 256, "The current source could not be probed. Supply a replacement link first."); result = -1;
+    } else if (request->choice == DOWNLOAD_RECOVERY_REPLACE || request->choice == DOWNLOAD_RECOVERY_RESTART) {
+        uint64_t unused; db_error_t detail = {0};
+        if (db_next_numbers(context->database, &unused, &record.queue_order, &detail) != 0) {
+            snprintf(error, 256, "%s", detail.message); result = -1;
+        } else {
+            if (request->choice == DOWNLOAD_RECOVERY_REPLACE) {
+                if (record.issue_revision == UINT64_MAX) {
+                    snprintf(error, 256, "Recovery revisions are exhausted."); result = -1;
+                } else record.issue_revision++;
+                if (result == 0 && set_candidate(&record, request->replacement_url, NULL) != 0) {
+                    snprintf(error, 256, "Unable to copy the replacement URL."); result = -1;
+                }
+                record.recovery = DB_RECOVERY_REPLACE;
+            } else record.recovery = DB_RECOVERY_RESTART;
+            record.status = DB_QUEUED;
+        }
+    } else { snprintf(error, 256, "Unknown recovery choice."); result = -1; }
+    if (result == 0) result = save_record(context, &record, error);
+    db_record_clear(&record);
+    return result;
+}
+
 static void scheduler_loop(void *argument) {
     downloader_t *context = argument;
     message_t *close_request = NULL;
@@ -1096,12 +1318,18 @@ static void scheduler_loop(void *argument) {
             message->result = create_record(context, message);
         } else if (message->kind == COMMAND_START) {
             context->enabled = 1;
+        } else if (message->kind == COMMAND_RESOLVE) {
+            disarm(context, "Power action disarmed because a recovery decision was submitted.");
+            message->result = resolve_issue(context, message->recovery_request, message->error);
         } else if (message->kind == COMMAND_RESUME) {
             disarm(context, "Power action cancelled because a download was requeued.");
             db_record_t record = {0};
             message->result = copy_for_id(context, message->id, &record, message->error);
             if (message->result == 0) {
-                if (record.status != DB_FAILED && record.status != DB_PAUSED) {
+                if (record.issue != DB_ISSUE_NONE || record.status == DB_NEEDS_ATTENTION || record.status == DB_CANCELED) {
+                    snprintf(message->error, 256, "Resolve the saved file-change warning before resuming this job.");
+                    message->result = -1;
+                } else if (record.status != DB_FAILED && record.status != DB_PAUSED) {
                     snprintf(message->error, 256, "Only failed or paused downloads can be resumed.");
                     message->result = -1;
                 } else {
@@ -1325,4 +1553,11 @@ int downloader_close(downloader_t *context, downloader_error_t *error) {
     net_cleanup();
     context_open = 0;
     return result == 0 ? 0 : fail(error, message.error);
+}
+
+int downloader_resolve_issue(downloader_t *context, const downloader_recovery_request_t *request,
+                             downloader_error_t *error) {
+    if (context == NULL || request == NULL) return fail(error, "A context and recovery request are required.");
+    message_t message = {0}; message.kind = COMMAND_RESOLVE; message.recovery_request = request;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
 }

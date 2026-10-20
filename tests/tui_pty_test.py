@@ -278,12 +278,67 @@ def test_launch_modes(executable, root):
             terminal.close()
 
 
+def test_recovery_ui(executable, helper, root, state, base):
+    subprocess.run([helper, "prepare-recovery", base, str(root)], check=True, timeout=25)
+    with state.lock:
+        state.versions["/pause/ui-source.bin"] = 2
+    terminal = Terminal(executable, root, cols=80, rows=24)
+    try:
+        terminal.send("rs")
+        terminal.wait("Needs attention")
+        assert "DOWNLOAD RECOVERY" not in terminal.display
+        terminal.send("r")
+        terminal.wait("DOWNLOAD RECOVERY")
+        terminal.snapshot("source-change-compact")
+        terminal.send("\r")  # Default is Keep for later, not restart.
+        terminal.wait("Needs attention")
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            assert next(csv.DictReader(source))["generation"] == "1"
+        terminal.send("r")
+        terminal.send(b"\x1b[19~")  # Power cancellation never leaves the recovery dialog.
+        terminal.wait("DOWNLOAD RECOVERY")
+        terminal.resize(120, 40)
+        terminal.wait("DOWNLOAD RECOVERY")
+        terminal.send("\t\t\t\r")  # Cancel download, preserving parts.
+        terminal.wait("Canceled")
+        assert (root / "data" / "partials" / "1" / "1").is_dir()
+        terminal.send("r\t\r")
+        terminal.wait("REPLACEMENT LINK")
+        terminal.send(b"\x01\x0b")
+        terminal.send("invalid-link\r")
+        terminal.wait("Enter one HTTP or HTTPS replacement URL")
+        assert "invalid-link" in terminal.display
+        terminal.send(b"\x01\x0b")
+        terminal.send(base + "/normal/not-original.bin\r")
+        terminal.wait("Cannot verify the original file")
+        terminal.send("r")
+        terminal.wait("Cannot verify original file")
+        terminal.snapshot("source-change-unverified")
+        assert "not-original.bin" in terminal.display
+        terminal.send("\t\t\r")  # Explicitly restart this different resource.
+        terminal.wait("1 files", timeout=12)
+        terminal.send("q")
+        terminal.finish()
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            saved = next(csv.DictReader(source))
+        assert saved["generation"] == "2" and saved["status"] == "completed"
+        assert Path(saved["destination"]).name == "not-original.bin"
+    except BaseException:
+        print(terminal.display, flush=True)
+        raise
+    finally:
+        terminal.close()
+
+
 def main():
     executable = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix="blitz-tui-") as temporary:
         test_launch_modes(executable, Path(temporary) / "launch")
         with fixture() as (state, base):
             test_ui(executable, Path(temporary), state, base)
+        if len(sys.argv) > 2:
+            with fixture() as (state, base):
+                test_recovery_ui(executable, os.path.abspath(sys.argv[2]), Path(temporary) / "recovery", state, base)
     print("Notcurses PTY layout, Unicode input, resize, mouse, settings and power cancellation passed.")
 
 

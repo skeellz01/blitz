@@ -5,6 +5,7 @@
 #include "file.h"
 #include "net.h"
 #include "thread.h"
+#include "hash.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -114,7 +115,8 @@ static downloader_snapshot_t wait_terminal(downloader_t *context, size_t count) 
         CHECK(*snapshot.error == '\0');
         int terminal = snapshot.count == count && snapshot.active == 0;
         for (size_t i = 0; i < snapshot.count; i++) {
-            if (snapshot.records[i].status != DB_COMPLETED && snapshot.records[i].status != DB_FAILED) terminal = 0;
+            if (snapshot.records[i].status != DB_COMPLETED && snapshot.records[i].status != DB_FAILED && snapshot.records[i].status != DB_NEEDS_ATTENTION &&
+                snapshot.records[i].status != DB_CANCELED) terminal = 0;
         }
         if (terminal) return snapshot;
         downloader_snapshot_clear(&snapshot);
@@ -334,6 +336,13 @@ static void test_pause(const char *base, const char *root, int changed) {
     }
     CHECK(downloader_start_queue(context, NULL) == 0);
     snapshot = wait_terminal(context, 1);
+    if (changed) {
+        CHECK(snapshot.records[0].status == DB_NEEDS_ATTENTION && snapshot.records[0].issue == DB_ISSUE_SOURCE_CHANGED);
+        CHECK(snapshot.records[0].generation == 1 && snapshot.records[0].completed_bytes == 20 * PIECE);
+        downloader_recovery_request_t request = {1, snapshot.records[0].issue_revision, DOWNLOAD_RECOVERY_RESTART, NULL};
+        CHECK(downloader_resolve_issue(context, &request, NULL) == 0);
+        downloader_snapshot_clear(&snapshot); snapshot = wait_terminal(context, 1);
+    }
     check_output(&snapshot.records[0], changed ? 2 : 1, DATA_SIZE);
     CHECK(snapshot.records[0].generation == (uint64_t) (changed ? 2 : 1));
     CHECK(control_number(base, count_path) == (unsigned) (changed ? 2 : 1));
@@ -346,10 +355,11 @@ static void test_changing(const char *base, const char *root) {
     enqueue(context, base, "/changing/mid.bin");
     CHECK(downloader_start_queue(context, NULL) == 0);
     downloader_snapshot_t snapshot = wait_terminal(context, 1);
-    CHECK(snapshot.records[0].status == DB_FAILED && snapshot.records[0].completed_bytes == 0);
+    CHECK(snapshot.records[0].status == DB_NEEDS_ATTENTION && snapshot.records[0].completed_bytes == 0);
     CHECK(file_exists(snapshot.records[0].destination, NULL) == 0);
+    downloader_recovery_request_t request = {1, snapshot.records[0].issue_revision, DOWNLOAD_RECOVERY_RESTART, NULL};
+    CHECK(downloader_resolve_issue(context, &request, NULL) == 0);
     downloader_snapshot_clear(&snapshot);
-    CHECK(resume_download(context, 1, NULL) == 0);
     snapshot = wait_terminal(context, 1);
     check_output(&snapshot.records[0], 2, DATA_SIZE);
     CHECK(snapshot.records[0].generation == 2);
@@ -402,6 +412,8 @@ static void test_publication(const char *base, const char *root) {
         char *destination = file_join(downloads, name);
         CHECK(directory && ready && destination && file_make_dirs(directory, NULL) == 0);
         CHECK(file_write_atomic(ready, bytes, sizeof(bytes), NULL) == 0);
+        char ready_hash[65];
+        CHECK(hash_checkpoint_save(ready, 0, 63, ready_hash, NULL) == 0);
         if (id == 1) CHECK(file_copy(ready, destination, NULL) == 0);
         snprintf(url, sizeof(url), "%s/must-not-contact/%s", base, name);
         db_record_t record = {0};
@@ -1046,10 +1058,191 @@ static void test_progress(const char *base, const char *root) {
     CHECK(downloader_close(context, NULL) == 0);
 }
 
+static void decide(downloader_t *context, const db_record_t *record, downloader_recovery_t choice, const char *url) {
+    downloader_recovery_request_t request = {record->id, record->issue_revision, choice, url};
+    downloader_error_t error = {0};
+    if (downloader_resolve_issue(context, &request, &error) != 0) {
+        fprintf(stderr, "Recovery failed: %s\n", error.message); CHECK(0);
+    }
+}
+
+static void test_recovery(const char *base, const char *root, int digest) {
+    const char *route = digest ? "/pause/digest-original.bin" : "/pause/original.bin";
+    create_paused(base, root, route);
+    downloader_t *context = open_context(root);
+    char change[256]; snprintf(change, sizeof(change), "/control/change%s", route); action(base, change);
+    CHECK(resume_download(context, 1, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue == DB_ISSUE_SOURCE_CHANGED);
+    CHECK(state.records[0].generation == 1 && state.records[0].completed_bytes == 20 * PIECE);
+    CHECK((strlen(state.records[0].expected_sha256) == 64) == digest);
+    downloader_recovery_request_t stale = {1, state.records[0].issue_revision - 1, DOWNLOAD_RECOVERY_RESTART, NULL};
+    CHECK(downloader_resolve_issue(context, &stale, NULL) == -1);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_CANCEL, NULL);
+    downloader_recovery_request_t old_decision = {1, state.records[0].issue_revision, DOWNLOAD_RECOVERY_RESTART, NULL};
+    CHECK(downloader_resolve_issue(context, &old_decision, NULL) == -1);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+    context = open_context(root);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    state = history(context);
+    CHECK(state.records[0].status == DB_CANCELED && state.active == 0);
+    CHECK(resume_download(context, 1, NULL) == -1);
+    char missing[512]; snprintf(missing, sizeof(missing), "%s/error/missing-original.bin", base);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_REPLACE, missing);
+    downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].generation == 1);
+    CHECK(state.records[0].completed_bytes == 20 * PIECE && !strcmp(state.records[0].candidate_url, missing));
+    CHECK(strstr(state.records[0].url, route) != NULL);
+    char replacement[512]; snprintf(replacement, sizeof(replacement), "%s/%s/replacement.bin", base, digest ? "mirror" : "normal");
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_REPLACE, replacement);
+    downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+    if (digest) {
+        check_output(&state.records[0], 1, DATA_SIZE);
+        CHECK(state.records[0].generation == 1 && !strcmp(state.records[0].url, replacement));
+        CHECK(control_number(base, "/control/range-count/mirror/replacement.bin/0/65535") == 0);
+        CHECK(*state.records[0].actual_sha256 && !strcmp(state.records[0].actual_sha256, state.records[0].expected_sha256));
+    } else {
+        // Identical ETags and file sizes at a different URL prove nothing.
+        CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue == DB_ISSUE_IDENTITY_UNVERIFIABLE);
+        CHECK(state.records[0].generation == 1 && !strcmp(state.records[0].candidate_url, replacement));
+        decide(context, &state.records[0], DOWNLOAD_RECOVERY_RESTART, NULL);
+        downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+        check_output(&state.records[0], 1, DATA_SIZE);
+        CHECK(state.records[0].generation == 2 && strstr(state.records[0].destination, "replacement.bin") != NULL);
+    }
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+}
+
+static void test_repeated_change(const char *base, const char *root) {
+    create_paused(base, root, "/pause/repeated.bin");
+    downloader_t *context = open_context(root);
+    action(base, "/control/change/pause/repeated.bin");
+    CHECK(resume_download(context, 1, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    uint64_t revision = state.records[0].issue_revision;
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+    context = open_context(root); state = history(context);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_RESTART, NULL);
+    downloader_snapshot_clear(&state);
+    // Approval is for v2. The queued restart must not silently accept v3.
+    action(base, "/control/change/pause/repeated.bin");
+    CHECK(downloader_start_queue(context, NULL) == 0); state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue_revision > revision);
+    CHECK(state.records[0].generation == 1 && state.records[0].completed_bytes == 20 * PIECE);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_RESTART, NULL);
+    downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+    check_output(&state.records[0], 3, DATA_SIZE);
+    CHECK(state.records[0].generation == 2);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+}
+
+static void test_checkpoint_integrity(const char *base, const char *root) {
+    create_paused(base, root, "/pause/integrity.bin");
+    char *piece = file_join(root, "data/partials/1/1/00000000000000000000-00000000000000065535.part");
+    unsigned char bytes[PIECE]; memset(bytes, 0xff, sizeof(bytes));
+    CHECK(piece && file_write_atomic(piece, bytes, sizeof(bytes), NULL) == 0);
+    // Missing sidecars are legacy/uncommitted data, never self-certified.
+    char *sidecar = file_join(root, "data/partials/1/1/00000000000000065536-00000000000000131071.part.sha256");
+    CHECK(sidecar && file_remove(sidecar, NULL) == 0);
+    downloader_t *context = open_context(root);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    check_output(&state.records[0], 1, DATA_SIZE);
+    CHECK(control_number(base, "/control/range-count/pause/integrity.bin/0/65535") >= 2);
+    CHECK(control_number(base, "/control/range-count/pause/integrity.bin/65536/131071") == 2);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+    free(piece); free(sidecar);
+}
+
+static void test_range_unavailable(const char *base, const char *root) {
+    create_paused(base, root, "/pause/lost-ranges.bin");
+    downloader_t *context = open_context(root);
+    action(base, "/control/disable-ranges/pause/lost-ranges.bin");
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue == DB_ISSUE_IDENTITY_UNVERIFIABLE);
+    CHECK(state.records[0].completed_bytes == 20 * PIECE && state.records[0].generation == 1);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_RESTART, NULL);
+    downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+    check_output(&state.records[0], 1, DATA_SIZE);
+    CHECK(state.records[0].generation == 2 && state.records[0].worker_count == 1 && state.records[0].checkpoint_size == 0);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+}
+
+static void test_restart_filename(const char *base, const char *root) {
+    downloader_t *context = open_context(root);
+    enqueue(context, base, "/mutable-link");
+    CHECK(downloader_start_queue(context, NULL) == 0); wait_held(base, 10);
+    action(base, "/control/release-after/pause/fl-studio-21.6.dmg");
+    CHECK(downloader_close(context, NULL) == 0);
+    context = open_context(root); action(base, "/control/change/mutable-link");
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION);
+    CHECK(strstr(state.records[0].destination, "fl-studio-21.6.dmg") != NULL);
+    CHECK(strstr(state.records[0].candidate_effective_url, "fl-studio-21.9.dmg") != NULL);
+    char *collision = file_join(root, "Downloads-文件/fl-studio-21.9.dmg");
+    CHECK(collision && file_write_atomic(collision, "existing", 8, NULL) == 0);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_RESTART, NULL);
+    downloader_snapshot_clear(&state); state = wait_terminal(context, 1);
+    check_output(&state.records[0], 1, DATA_SIZE);
+    CHECK(strstr(state.records[0].destination, "fl-studio-21.9 (1).dmg") != NULL);
+    CHECK(state.records[0].id == 1 && state.records[0].generation == 2);
+    unsigned char *bytes = NULL; size_t length;
+    CHECK(file_read_all(collision, &bytes, &length, NULL) == 0 && length == 8 && !memcmp(bytes, "existing", 8));
+    free(bytes); free(collision); downloader_snapshot_clear(&state);
+    CHECK(downloader_close(context, NULL) == 0);
+}
+
+static void test_digests(const char *base, const char *root) {
+    fake_actions_t fake; init_fake(&fake, root);
+    char *directory = file_join(root, "Downloads");
+    downloader_t *context = open_fake(root, directory, &fake);
+    preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
+    enqueue(context, base, "/bad-digest/file.bin");
+    CHECK(downloader_arm_power(context, NULL) == 0 && downloader_start_queue(context, NULL) == 0);
+    downloader_snapshot_t state = wait_terminal(context, 1);
+    CHECK(state.records[0].status == DB_NEEDS_ATTENTION && state.records[0].issue == DB_ISSUE_CHECKSUM_MISMATCH);
+    CHECK(state.countdown_ms == -1 && state.armed_action == SETTINGS_ACTION_NONE && action_count(&fake) == 0);
+    CHECK(file_exists(state.records[0].destination, NULL) == 0);
+    CHECK(*state.records[0].expected_sha256 && *state.records[0].actual_sha256);
+    decide(context, &state.records[0], DOWNLOAD_RECOVERY_CANCEL, NULL);
+    downloader_snapshot_clear(&state);
+    enqueue(context, base, "/digest/good.bin");
+    enqueue(context, base, "/partial-digest/range-only.bin");
+    enqueue(context, base, "/malformed-digest/bad.bin");
+    enqueue(context, base, "/conflict-digest/bad.bin");
+    enqueue(context, base, "/unknown/trailer-digest-good.bin");
+    enqueue(context, base, "/unknown/trailer-digest-wrong.bin");
+    state = wait_terminal(context, 7);
+    check_output(&state.records[1], 1, DATA_SIZE);
+    CHECK(*state.records[1].expected_sha256 && !strcmp(state.records[1].actual_sha256, state.records[1].expected_sha256));
+    check_output(&state.records[2], 1, DATA_SIZE);
+    CHECK(!*state.records[2].expected_sha256 && *state.records[2].actual_sha256);
+    CHECK(state.records[3].status == DB_FAILED && state.records[4].status == DB_FAILED);
+    CHECK(strstr(state.records[3].error, "Repr-Digest") && strstr(state.records[4].error, "Repr-Digest"));
+    check_output(&state.records[5], 1, DATA_SIZE);
+    CHECK(*state.records[5].expected_sha256 && !strcmp(state.records[5].actual_sha256, state.records[5].expected_sha256));
+    CHECK(state.records[6].status == DB_NEEDS_ATTENTION && state.records[6].issue == DB_ISSUE_CHECKSUM_MISMATCH);
+    CHECK(file_exists(state.records[6].destination, NULL) == 0);
+    CHECK(action_count(&fake) == 0);
+    downloader_snapshot_clear(&state); CHECK(downloader_close(context, NULL) == 0);
+    free(directory); clear_fake(&fake);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     const char *mode = argv[1], *base = argv[2], *root = argv[3];
-    if (strcmp(mode, "progress-resume") == 0) test_progress_resume(base, root);
+    if (strcmp(mode, "prepare-recovery") == 0) create_paused(base, root, "/pause/ui-source.bin");
+    else if (strcmp(mode, "range-unavailable") == 0) test_range_unavailable(base, root);
+    else if (strcmp(mode, "restart-filename") == 0) test_restart_filename(base, root);
+    else if (strcmp(mode, "recovery") == 0) test_recovery(base, root, 1);
+    else if (strcmp(mode, "replacement-unproven") == 0) test_recovery(base, root, 0);
+    else if (strcmp(mode, "repeated-change") == 0) test_repeated_change(base, root);
+    else if (strcmp(mode, "checkpoint-integrity") == 0) test_checkpoint_integrity(base, root);
+    else if (strcmp(mode, "digests") == 0) test_digests(base, root);
+    else if (strcmp(mode, "progress-resume") == 0) test_progress_resume(base, root);
     else if (strcmp(mode, "progress") == 0) test_progress(base, root);
     else if (strcmp(mode, "basic") == 0) test_basic(base, root);
     else if (strcmp(mode, "filenames") == 0) test_filenames(base, root);

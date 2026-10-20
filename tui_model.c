@@ -6,7 +6,8 @@ int tui_matches(db_status_t status, tui_filter_t filter) {
     return filter == TUI_ALL || (filter == TUI_ACTIVE && status == DB_ONGOING) ||
         (filter == TUI_WAITING && (status == DB_QUEUED || status == DB_PAUSED)) ||
         (filter == TUI_COMPLETED && status == DB_COMPLETED) ||
-        (filter == TUI_FAILED && status == DB_FAILED);
+        (filter == TUI_FAILED && status == DB_FAILED) ||
+        (filter == TUI_ATTENTION && (status == DB_NEEDS_ATTENTION || status == DB_CANCELED));
 }
 
 size_t tui_filter_records(const downloader_snapshot_t *snapshot, tui_filter_t filter,

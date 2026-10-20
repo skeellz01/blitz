@@ -35,6 +35,8 @@ static int menu_events(void *argument) {
     while (downloader_next_notice(events->context, &notice, NULL) == 1) {
         if (notice.kind == DOWNLOAD_NOTICE_COMPLETED)
             printf("\n[Blitz] Download #%" PRIu64 " completed: %s\n", notice.id, notice.message);
+        else if (notice.kind == DOWNLOAD_NOTICE_NEEDS_ATTENTION)
+            printf("\n[Blitz] Download #%" PRIu64 " needs attention: %s Select Retry/resume by ID to review.\n", notice.id, notice.message);
         else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED && notice.id != 0)
             printf("\n[Blitz] Download #%" PRIu64 " action failed: %s\n", notice.id, notice.message);
         else if (notice.kind == DOWNLOAD_NOTICE_ACTION_FAILED)
@@ -156,6 +158,48 @@ static int parse_id(const char *text, uint64_t *id) {
     return number != 0 ? 0 : -1;
 }
 
+static int recover_or_resume(downloader_t *context, uint64_t id) {
+    downloader_snapshot_t state = {0}; downloader_error_t error = {0};
+    if (downloader_history(context, &state, &error) != 0) { fprintf(stderr, "%s\n", error.message); return 1; }
+    const db_record_t *record = NULL;
+    for (size_t i = 0; i < state.count; i++) if (state.records[i].id == id) record = &state.records[i];
+    if (record == NULL || record->issue == DB_ISSUE_NONE) {
+        if (resume_download(context, id, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        else puts("Download requeued. Select Start queue if the queue is stopped.");
+        downloader_snapshot_clear(&state); return 1;
+    }
+    printf("\n%s: download #%" PRIu64 "\n%s\n", db_issue_name(record->issue), id, record->error);
+    printf("Original file: %s\nOriginal URL: %s\nOriginal size: %" PRId64 " bytes\nOriginal SHA-256: %s\n",
+        record->destination, record->effective_url, record->total_size,
+        *record->expected_sha256 ? record->expected_sha256 : "not supplied by server");
+    printf("Current URL: %s\nCurrent size: %" PRId64 " bytes\nCurrent SHA-256: %s\n",
+        record->candidate_effective_url != NULL ? record->candidate_effective_url : "unavailable",
+        record->candidate_size, *record->candidate_sha256 ? record->candidate_sha256 : "not supplied by server");
+    puts("Original parts are preserved. Restart discards previous progress after the source is revalidated.");
+    puts("1. Provide replacement link\n2. Restart current file with its new filename\n3. Cancel download (keep history and parts)\n4. Keep for later [default]");
+    downloader_recovery_request_t request = {id, record->issue_revision, DOWNLOAD_RECOVERY_CANCEL, NULL};
+    char *choice = NULL, *replacement = NULL;
+    int read = read_line("Recovery choice: ", &choice), submit = 0;
+    if (read > 0 && strcmp(choice, "1") == 0) {
+        read = read_line("Replacement HTTP/HTTPS URL: ", &replacement);
+        request.choice = DOWNLOAD_RECOVERY_REPLACE; request.replacement_url = replacement; submit = read > 0;
+    } else if (read > 0 && strcmp(choice, "2") == 0) {
+        char *answer = NULL;
+        read = read_line("Restart from scratch and replace the old progress? [y/N]: ", &answer);
+        submit = read > 0 && (strcmp(answer, "y") == 0 || strcmp(answer, "Y") == 0);
+        request.choice = DOWNLOAD_RECOVERY_RESTART; free(answer);
+    } else if (read > 0 && strcmp(choice, "3") == 0) submit = 1;
+    // The copied snapshot pins the displayed revision while the user decides.
+    // The scheduler rejects it if the issue has since changed.
+    if (submit) {
+        if (downloader_resolve_issue(context, &request, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        else puts(request.choice == DOWNLOAD_RECOVERY_CANCEL ? "Download canceled. History and parts kept." :
+            "Recovery queued. Select Start queue if the queue is stopped.");
+    }
+    free(choice); free(replacement); downloader_snapshot_clear(&state);
+    return read;
+}
+
 int main(int argc, char **argv) {
     downloader_config_t config = {0};
     int interface = 0; // 0 automatic, 1 TUI, 2 console.
@@ -255,8 +299,7 @@ int main(int argc, char **argv) {
             if (read > 0) {
                 uint64_t id;
                 if (parse_id(text, &id) != 0) fprintf(stderr, "Enter a positive numeric ID.\n");
-                else if (resume_download(context, id, &error) != 0) fprintf(stderr, "%s\n", error.message);
-                else puts("Download requeued. Select Start queue if the queue is stopped.");
+                else read = recover_or_resume(context, id);
             }
             free(text);
         } else if (strcmp(choice, "4") == 0) {

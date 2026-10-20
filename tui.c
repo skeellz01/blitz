@@ -33,7 +33,7 @@
 #define GREEN   0x65d6a4u
 #define RED     0xf38b97u
 
-typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ARM } dialog_t;
+typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ARM, D_RECOVERY, D_LINK } dialog_t;
 typedef struct { int y, x, w; uint32_t key; } hit_t;
 typedef struct {
     downloader_t *context;
@@ -49,6 +49,7 @@ typedef struct {
     int focus, detail_scroll, rows, cols, list_width, list_height, quitting, small_quit;
     int modal_y, modal_x, modal_h, modal_w, ascii;
     settings_t settings;
+    db_record_t recovery_record; // Owned copy pins the displayed issue revision.
     char *override;
     char *draft; // Authoritative UTF-8 input; the reader holds only its viewport.
     size_t input_cursor, input_view;
@@ -60,7 +61,8 @@ typedef struct {
 
 static volatile sig_atomic_t interrupted;
 static void on_signal(int number) { interrupted = number; }
-static const char *filters[] = {"All", "Active", "Waiting", "Completed", "Failed"};
+static const char *filters[] = {"All", "Active", "Waiting", "Completed", "Failed", "Attention"};
+static const char* text_or_empty(const char *value) { return value != NULL ? value : ""; }
 static const char *phases[] = {"Checking", "Downloading", "Assembling", "Publishing"};
 
 static uint64_t channels(uint32_t fg, uint32_t bg) {
@@ -189,7 +191,8 @@ static uint32_t status_color(db_status_t status) {
 static const char *status_label(ui_t *u, const db_record_t *r) {
     const downloader_progress_t *p = progress(u, r->id);
     return p ? phases[p->phase] : r->status == DB_QUEUED ? "Queued" : r->status == DB_PAUSED ? "Paused" :
-           r->status == DB_COMPLETED ? "Completed" : r->status == DB_FAILED ? "Failed" : "Checking";
+           r->status == DB_COMPLETED ? "Completed" : r->status == DB_FAILED ? "Failed" : r->status == DB_NEEDS_ATTENTION ? "Needs attention" :
+           r->status == DB_CANCELED ? "Canceled" : "Checking";
 }
 
 static void notify_ui(ui_t *u, const char *message, uint32_t color) {
@@ -221,7 +224,10 @@ static int refresh(ui_t *u, downloader_error_t *error) {
     while (downloader_next_notice(u->context, &n, NULL) == 1) {
         const char *message = n.kind == DOWNLOAD_NOTICE_COUNTDOWN ?
             "Queue completed successfully. Press F8 to cancel the power countdown." : n.message;
-        notify_ui(u, message, n.kind == DOWNLOAD_NOTICE_ACTION_FAILED ? RED : CYAN);
+        if (n.kind == DOWNLOAD_NOTICE_NEEDS_ATTENTION) {
+            char warning[512]; snprintf(warning, sizeof(warning), "Download #%" PRIu64 ": %.400s Press r to review.", n.id, message);
+            notify_ui(u, warning, AMBER);
+        } else notify_ui(u, message, n.kind == DOWNLOAD_NOTICE_ACTION_FAILED ? RED : CYAN);
     }
     if (*u->snapshot.error) {
         snprintf(error->message, sizeof(error->message), "%s", u->snapshot.error); return -1;
@@ -236,6 +242,7 @@ static void destroy_modal(ui_t *u) {
 
 static void close_dialog(ui_t *u) {
     destroy_modal(u); u->dialog = D_NONE; u->focus = 0; u->dialog_error[0] = 0;
+    db_record_clear(&u->recovery_record);
     settings_clear(&u->settings); free(u->override); u->override = NULL;
     free(u->draft); u->draft = NULL; u->input_cursor = u->input_view = 0;
 }
@@ -243,7 +250,7 @@ static void close_dialog(ui_t *u) {
 static int create_modal(ui_t *u) {
     if (u->dialog == D_NONE || u->cols < 80 || u->rows < 24) return 0;
     u->modal_w = u->cols > 100 ? 86 : u->cols - 8;
-    u->modal_h = u->dialog == D_SETTINGS ? 20 : u->dialog == D_HELP || u->dialog == D_DETAILS ? u->rows - 6 : u->dialog == D_ADD ? 15 : 12;
+    u->modal_h = u->dialog == D_RECOVERY ? 22 : u->dialog == D_SETTINGS ? 20 : u->dialog == D_HELP || u->dialog == D_DETAILS ? u->rows - 6 : (u->dialog == D_ADD || u->dialog == D_LINK) ? 15 : 12;
     if (u->modal_h > 28) u->modal_h = 28;
     u->modal_y = (u->rows - u->modal_h) / 2;
     u->modal_x = (u->cols - u->modal_w) / 2;
@@ -251,7 +258,7 @@ static int create_modal(ui_t *u) {
         .rows = (unsigned)u->modal_h, .cols = (unsigned)u->modal_w, .name = "blitz-dialog"};
     u->modal = ncplane_create(u->screen, &opts);
     if (!u->modal) return -1;
-    if (u->dialog == D_ADD || u->dialog == D_SETTINGS) {
+    if (u->dialog == D_ADD || u->dialog == D_SETTINGS || u->dialog == D_LINK) {
         ncplane_options input = {.y = 5, .x = 3, .rows = 1,
             .cols = (unsigned)u->modal_w - 6, .name = "blitz-input"};
         struct ncplane *p = ncplane_create(u->modal, &input);
@@ -278,8 +285,13 @@ static int open_dialog(ui_t *u, dialog_t dialog) {
             close_dialog(u); notify_ui(u, "Choose Shutdown or Restart in Settings before arming a power action.", AMBER); return 0;
         }
     }
-    if (dialog == D_ADD || dialog == D_SETTINGS) {
-        u->draft = file_string_copy(dialog == D_SETTINGS ? u->settings.download_directory : "");
+    if (dialog == D_RECOVERY || dialog == D_LINK) {
+        db_record_t *record = selected(u);
+        if (record == NULL || record->issue == DB_ISSUE_NONE || db_record_copy(&u->recovery_record, record) != 0) return -1;
+    }
+    if (dialog == D_ADD || dialog == D_SETTINGS || dialog == D_LINK) {
+        u->draft = file_string_copy(dialog == D_SETTINGS ? u->settings.download_directory :
+            dialog == D_LINK ? text_or_empty(u->recovery_record.candidate_url) : "");
         if (!u->draft) return -1;
         u->input_cursor = strlen(u->draft);
     }
@@ -420,6 +432,12 @@ static void draw_details(ui_t *u, struct ncplane *p, int y, int x, int w, int h,
         detail_text(u, p, top, bottom, ++row, x + 2, w - 4, MUTED, PANEL, "RESOLVED URL");
         row = wrap(u, p, row + 1, x + 2, w - 4, top, bottom, WHITE, r->effective_url);
     }
+    if (*r->expected_sha256 || *r->actual_sha256) {
+        detail_text(u, p, top, bottom, ++row, x + 2, w - 4, MUTED, PANEL, "EXPECTED SHA-256 (server)");
+        row = wrap(u, p, row + 1, x + 2, w - 4, top, bottom, WHITE, *r->expected_sha256 ? r->expected_sha256 : "Not supplied");
+        detail_text(u, p, top, bottom, ++row, x + 2, w - 4, MUTED, PANEL, "CALCULATED SHA-256");
+        row = wrap(u, p, row + 1, x + 2, w - 4, top, bottom, WHITE, r->actual_sha256);
+    }
     if (*r->error) {
         detail_text(u, p, top, bottom, ++row, x + 2, w - 4, RED, PANEL, "LAST MESSAGE");
         wrap(u, p, row + 1, x + 2, w - 4, top, bottom, RED, r->error);
@@ -526,10 +544,42 @@ static void draw_modal(ui_t *u) {
     if (!u->modal) return;
     struct ncplane *p = u->modal;
     int w = u->modal_w, h = u->modal_h;
-    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ARM POWER ACTION"};
+    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ARM POWER ACTION", "DOWNLOAD RECOVERY", "REPLACEMENT LINK"};
     box(u, p, 0, 0, h, w, titles[u->dialog]);
     text(u, p, 1, w - 12, 10, MUTED, PANEL, "Esc  Close");
-    if (u->dialog == D_ADD) {
+    if (u->dialog == D_RECOVERY) {
+        const db_record_t *r = &u->recovery_record;
+        char old_size[48], new_size[48]; size_text(r->total_size, old_size); size_text(r->candidate_size, new_size);
+        text(u, p, 2, 3, w - 6, AMBER, PANEL, db_issue_name(r->issue));
+        fmt(u, p, 3, 3, w - 6, MUTED, PANEL, "Version tags: %s -> %s", *r->etag ? r->etag : "unavailable",
+            *text_or_empty(r->candidate_etag) ? r->candidate_etag : "unavailable");
+        fmt(u, p, 4, 3, w - 6, WHITE, PANEL, "Original: %s (%s)", basename_utf8(r->destination), old_size);
+        text(u, p, 5, 3, w - 6, MUTED, PANEL, r->effective_url);
+        text(u, p, 6, 3, w - 6, MUTED, PANEL, "Original SHA-256");
+        text(u, p, 7, 3, w - 6, WHITE, PANEL, *r->expected_sha256 ? r->expected_sha256 : "not supplied by server");
+        fmt(u, p, 8, 3, w - 6, WHITE, PANEL, "Current: %s (%s)", basename_utf8(text_or_empty(r->candidate_effective_url)), new_size);
+        text(u, p, 9, 3, w - 6, MUTED, PANEL, text_or_empty(r->candidate_effective_url));
+        text(u, p, 10, 3, w - 6, MUTED, PANEL, "Current SHA-256");
+        text(u, p, 11, 3, w - 6, WHITE, PANEL, *r->candidate_sha256 ? r->candidate_sha256 : "not supplied by server");
+        wrap(u, p, 12, 3, w - 6, 12, 14, AMBER, r->error);
+        if (r->issue == DB_ISSUE_CHECKSUM_MISMATCH && *r->actual_sha256) {
+            text(u, p, 13, 3, w - 6, MUTED, PANEL, "Calculated SHA-256");
+            text(u, p, 14, 3, w - 6, RED, PANEL, r->actual_sha256);
+        }
+        text(u, p, 15, 3, w - 6, MUTED, PANEL, "Restart discards old progress and downloads the current file anew.");
+        text(u, p, 16, 3, w - 6, MUTED, PANEL, "Cancel keeps history and parts. Keep for later defers this choice.");
+        button(u, p, 17, 3, "Keep for later", u->focus == 0, UI_BUTTON_BASE);
+        button(u, p, 17, 24, "Replace link", u->focus == 1, UI_BUTTON_BASE + 1);
+        button(u, p, 17, 43, "Restart current", u->focus == 2, UI_BUTTON_BASE + 2);
+        button(u, p, 18, 3, "Cancel download", u->focus == 3, UI_BUTTON_BASE + 3);
+    } else if (u->dialog == D_LINK) {
+        text(u, p, 3, 3, w - 6, WHITE, PANEL, "Provide a link that serves the original file.");
+        text(u, p, 4, 3, w - 6, MUTED, PANEL, "REPLACEMENT URL");
+        text(u, p, 7, 3, w - 6, MUTED, PANEL, "The original resource/version or whole-file checksum must match.");
+        text(u, p, 8, 3, w - 6, MUTED, PANEL, "Your original parts stay safe if verification fails.");
+        button(u, p, 11, 3, "Verify & resume", u->focus == 1, UI_BUTTON_BASE + 1);
+        button(u, p, 11, 27, "Back", u->focus == 2, UI_BUTTON_BASE + 2);
+    } else if (u->dialog == D_ADD) {
         text(u, p, 3, 3, w - 6, WHITE, PANEL, "Paste an HTTP or HTTPS file URL");
         text(u, p, 4, 3, w - 6, MUTED, PANEL, "URL");
         text(u, p, 7, 3, w - 6, MUTED, PANEL, "Add & Start starts every eligible waiting download.");
@@ -682,7 +732,25 @@ static void action_result(ui_t *u, int result, const downloader_error_t *error, 
 static int activate(ui_t *u, int focus) {
     downloader_error_t error = {0};
     u->dialog_error[0] = 0;
-    if (u->dialog == D_ADD) {
+    if (u->dialog == D_RECOVERY || u->dialog == D_LINK) {
+        if (u->dialog == D_RECOVERY && focus == 0) { close_dialog(u); return 0; }
+        if (u->dialog == D_RECOVERY && focus == 1) return open_dialog(u, D_LINK);
+        if (u->dialog == D_LINK && focus == 2) return open_dialog(u, D_RECOVERY);
+        if (u->dialog == D_LINK && (!u->draft ||
+            (strncmp(u->draft, "http://", 7) && strncmp(u->draft, "https://", 8)) || strpbrk(u->draft, " \t\r\n"))) {
+            snprintf(u->dialog_error, sizeof(u->dialog_error), "Enter one HTTP or HTTPS replacement URL."); return 0;
+        }
+        downloader_recovery_request_t request = {u->recovery_record.id, u->recovery_record.issue_revision,
+            u->dialog == D_LINK ? DOWNLOAD_RECOVERY_REPLACE : focus == 2 ? DOWNLOAD_RECOVERY_RESTART : DOWNLOAD_RECOVERY_CANCEL,
+            u->dialog == D_LINK ? u->draft : NULL};
+        if (downloader_resolve_issue(u->context, &request, &error) != 0) {
+            snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
+        }
+        int canceled = request.choice == DOWNLOAD_RECOVERY_CANCEL;
+        close_dialog(u);
+        notify_ui(u, canceled ? "Download canceled. History and parts kept; press r to revisit." :
+            "Recovery queued. The source will be verified before continuing. Press s if the queue is stopped.", AMBER);
+    } else if (u->dialog == D_ADD) {
         if (focus == 3) { close_dialog(u); return 0; }
         char *url = file_string_copy(u->draft ? u->draft : "");
         if (!url) return -1;
@@ -770,12 +838,12 @@ static int handle_input(ui_t *u, ncinput *in) {
             return 0;
         }
         if (key == NCKEY_TAB) {
-            int count = u->dialog == D_ADD ? 4 : u->dialog == D_SETTINGS ? 5 : u->dialog == D_QUIT || u->dialog == D_ARM ? 2 : 1;
+            int count = (u->dialog == D_ADD || u->dialog == D_RECOVERY) ? 4 : u->dialog == D_LINK ? 3 : u->dialog == D_SETTINGS ? 5 : u->dialog == D_QUIT || u->dialog == D_ARM ? 2 : 1;
             u->focus = (u->focus + (ncinput_shift_p(in) ? count - 1 : 1)) % count; return 0;
         }
         if ((key == NCKEY_LEFT || key == NCKEY_RIGHT) && !u->reader && (u->dialog == D_QUIT || u->dialog == D_ARM)) { u->focus = !u->focus; return 0; }
         if (key == NCKEY_ENTER || key == '\r' || key == '\n')
-            return activate(u, u->reader && u->focus == 0 ? (u->dialog == D_ADD ? 1 : 3) : u->focus);
+            return activate(u, u->reader && u->focus == 0 ? ((u->dialog == D_ADD || u->dialog == D_LINK) ? 1 : 3) : u->focus);
         if (u->dialog == D_ADD && ((ncinput_ctrl_p(in) && key == 's') || key == 19)) return activate(u, 2);
         if (u->reader && u->focus == 0) {
             // Single-line fields: pasted line breaks/control bytes cannot invoke
@@ -794,7 +862,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     else if (key == NCKEY_TAB) {
         u->filter = (tui_filter_t)((u->filter + (ncinput_shift_p(in) ? TUI_FILTER_COUNT - 1 : 1)) % TUI_FILTER_COUNT); u->offset = 0;
         u->count = tui_filter_records(&u->snapshot, u->filter, u->visible, &u->selected);
-    } else if (key == NCKEY_ENTER || key == '\r' || key == '\n') { if (selected(u)) return open_dialog(u, D_DETAILS); }
+    } else if (key == NCKEY_ENTER || key == '\r' || key == '\n') { if (selected(u)) return open_dialog(u, selected(u)->issue != DB_ISSUE_NONE ? D_RECOVERY : D_DETAILS); }
     else if (key == 'n') return open_dialog(u, D_ADD);
     else if (key == ',') return open_dialog(u, D_SETTINGS);
     else if (key == '?') return open_dialog(u, D_HELP);
@@ -805,6 +873,7 @@ static int handle_input(ui_t *u, ncinput *in) {
         downloader_error_t e = {0}; action_result(u, downloader_start_queue(u->context, &e), &e, "Queue started. Downloads are on their way.");
     } else if (key == 'r') {
         db_record_t *r = selected(u);
+        if (r && r->issue != DB_ISSUE_NONE) return open_dialog(u, D_RECOVERY);
         if (!r || (r->status != DB_PAUSED && r->status != DB_FAILED)) notify_ui(u, "Select a paused or failed download to retry / resume.", AMBER);
         else {
             downloader_error_t e = {0}; action_result(u, resume_download(u->context, r->id, &e), &e, "Download requeued. Press s if the queue is stopped.");

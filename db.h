@@ -9,8 +9,14 @@
 #include <stdint.h>
 
 typedef enum {
-    DB_QUEUED, DB_ONGOING, DB_PAUSED, DB_COMPLETED, DB_FAILED
+    DB_QUEUED, DB_ONGOING, DB_PAUSED, DB_COMPLETED, DB_FAILED, DB_NEEDS_ATTENTION, DB_CANCELED
 } db_status_t;
+
+typedef enum {
+    DB_ISSUE_NONE, DB_ISSUE_SOURCE_CHANGED, DB_ISSUE_IDENTITY_UNVERIFIABLE,
+    DB_ISSUE_CHECKSUM_MISMATCH
+} db_issue_t;
+typedef enum { DB_RECOVERY_NONE, DB_RECOVERY_REPLACE, DB_RECOVERY_RESTART } db_recovery_t;
 
 typedef struct {
     uint64_t id;
@@ -28,6 +34,20 @@ typedef struct {
     char *error;
     int64_t created_at;
     int64_t updated_at;
+    char expected_sha256[65];
+    char actual_sha256[65];
+    db_issue_t issue;
+    uint64_t issue_revision;
+    // Original identity stays above; these fields describe the proposed source.
+    // Candidate strings may be NULL when there is no pending recovery.
+    char *candidate_url;
+    char *candidate_effective_url;
+    char *candidate_etag;
+    char candidate_sha256[65];
+    int64_t candidate_size;
+    int candidate_ranges;
+    db_recovery_t recovery;
+
 } db_record_t;
 
 typedef struct { char message[256]; } db_error_t;
@@ -48,5 +68,6 @@ int db_next_numbers(const db_t *database, uint64_t *id, uint64_t *order, db_erro
 int db_record_copy(db_record_t *destination, const db_record_t *source);
 void db_record_clear(db_record_t *record);
 const char* db_status_name(db_status_t status);
+const char* db_issue_name(db_issue_t issue);
 
 #endif //BLITZ_DB_H

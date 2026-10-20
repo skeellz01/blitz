@@ -34,6 +34,7 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 - C (C17)
 - CMake (currently requires 4.2 or newer)
 - libcurl 7.85 or newer, built with HTTP and HTTPS support
+- OpenSSL 3.0 or newer Crypto library for SHA-256 (independent of libcurl’s TLS backend)
 - Notcurses 3 and pkg-config for the optional dashboard (`notcurses-core`; no multimedia APIs used)
 - Python 3 for the local-server network tests
 
@@ -41,9 +42,11 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 
 On macOS, CMake can use the libcurl supplied with the Xcode Command Line Tools or Xcode SDK. If it cannot find a suitable version, install one with `brew install curl` and configure with `-DCURL_ROOT="$(brew --prefix curl)"`.
 
-On Debian/Ubuntu, install the development package with `sudo apt install libcurl4-openssl-dev`. On Fedora, use `sudo dnf install libcurl-devel`. Check that your distribution provides libcurl 7.85 or newer; older releases may require an upgrade or a separate libcurl installation.
+Install OpenSSL’s development package as well: `brew install openssl@3` on macOS, `sudo apt install libssl-dev` on Debian/Ubuntu, or `sudo dnf install openssl-devel` on Fedora. CMake requires OpenSSL 3.0 or newer and links only its Crypto component; use `-DOPENSSL_ROOT_DIR=/absolute/prefix` for a custom installation.
 
-On Windows, use a libcurl build matching your compiler and architecture, including its HTTPS backend. For example, with vcpkg and 64-bit MSVC, install `curl:x64-windows` and pass `-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake` to CMake, adjusting the path to your vcpkg checkout. In CLion, put this option in your CMake profile and reload the project. Keep any required runtime DLLs available when running Blitz.
+On Debian/Ubuntu, install the curl development package with `sudo apt install libcurl4-openssl-dev`. On Fedora, use `sudo dnf install libcurl-devel`. Check that your distribution provides libcurl 7.85 or newer; older releases may require an upgrade or a separate libcurl installation.
+
+On Windows, use a libcurl build matching your compiler and architecture, including its HTTPS backend. For example, with vcpkg and 64-bit MSVC, install `curl:x64-windows` and `openssl:x64-windows` and pass `-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake` to CMake, adjusting the path to your vcpkg checkout. In CLion, put this option in your CMake profile and reload the project. Keep any required runtime DLLs available when running Blitz.
 
 ```sh
 cmake -S . -B build
@@ -128,11 +131,32 @@ For isolated profiles or development, override the directories explicitly:
 ./build/blitz --data-dir /absolute/path/to/history --downloads-dir /absolute/path/to/output
 ```
 
-The CSV stores job IDs, queue order, URLs, destinations, statuses (`queued`, `ongoing`, `paused`, `completed`, `failed`), sizes, partition settings, generations, validators, errors, and timestamps. Fields support commas, quotes, and embedded newlines. Unknown schemas or malformed history cause an error and are preserved. A session lock prevents another process from using the same history simultaneously.
+The CSV stores job IDs, queue order, URLs, destinations, statuses (`queued`, `ongoing`, `paused`, `completed`, `failed`, `needs_attention`, `canceled`), sizes, partition settings, generations, validators, errors, and timestamps. Fields support commas, quotes, and embedded newlines. Unknown schemas or malformed history cause an error and are preserved. A session lock prevents another process from using the same history simultaneously.
 
 Each successful CSV update replaces an entire synced snapshot atomically. Workers have separate files and send progress to the scheduler; only the scheduler updates history. A storage failure stops dispatch and requests a checkpointed shutdown.
 
-On resume, Blitz rechecks the effective URL, size, and strong ETag. Matching jobs reuse completed checkpoint files, even if CSV progress lagged when the process was killed. Unfinished temporary pieces are downloaded again. A changed identity starts a new generation; old parts cannot be reused under a new validator. Without reliable range/version support, Blitz restarts safely in one request.
+On resume, Blitz rechecks the effective URL, size, strong ETag, and any server-supplied whole-file SHA-256. Matching jobs reuse verified checkpoints, even if CSV progress lagged when the process was killed. Unfinished temporary pieces are downloaded again. A changed or unverifiable source now becomes **Needs attention**; Blitz preserves the original identity and parts instead of silently restarting. Jobs needing attention and canceled jobs stay out of automatic scheduling. Other downloads keep running.
+
+### Changed links and recovery
+
+Press `r` on an affected TUI download, or choose **Retry/resume by ID** in the console, to review the original and current source information:
+
+- **Provide replacement link:** supply a link to the original version. Parts can be reused when it resolves to the original resource with the same strong ETag and size, or when both servers supply the same whole-file SHA-256 and size. Guarded range support is required. Matching filenames, sizes, or ETags at unrelated URLs are not sufficient proof. Failed replacement URLs remain saved for another attempt.
+- **Restart current:** explicitly accept a fresh download of the displayed current source. Blitz rechecks it immediately before restarting; another detectable change requires a new decision. It retains the job ID and folder, reserves the newly resolved filename without overwriting existing files, durably commits a new generation, and only then removes superseded parts.
+- **Cancel download:** retain history and parts but remove the job from automatic scheduling. Press `r` later to revisit its recovery choices.
+- **Keep for later / Esc:** defer the decision. This is the default TUI action.
+
+The TUI’s **Attention** filter includes pending recoveries and retained cancellations. Notices do not interrupt another text-entry dialog, and F8 still cancels power actions everywhere. Source changes during a transfer follow the same recovery flow after active workers settle. Every issue disarms the current queue run’s power action.
+
+### Checksums and history upgrades
+
+Each completed checkpoint has a synced SHA-256 sidecar bound to its byte range and generation directory. Blitz verifies it before reuse and verifies the exact bytes copied during assembly. Missing or damaged pieces are repaired using guarded requests to the confirmed version. A checkpoint is not acknowledged in history until both its data and checksum have been saved.
+
+Blitz requests and accepts SHA-256 from the HTTP **Repr-Digest** field, including full-response trailers. This describes the whole representation. A range response’s **Content-Digest** is not treated as a whole-file checksum. Weak ETags and unsupported hash algorithms do not provide whole-file proof; malformed or conflicting SHA-256 fields produce a metadata error. There is no manual checksum field.
+
+Before publication, Blitz hashes the ready file and checks any expected server digest. A mismatch becomes **Needs attention** and prevents publication, completion actions, and power countdowns. Without an expected server digest, the calculated SHA-256 is recorded but is not presented as independent verification of the original file. ETags remain HTTP version identifiers; they are not assumed to be cryptographic hashes.
+
+CSV history now uses schema version 2. Version-1 histories are fully validated, backed up as `downloads.csv.v1.bak`, then atomically upgraded. Invalid histories are preserved. Existing pieces without historical sidecars must first match guarded remote ranges before Blitz creates sidecars; hashing the current local data alone would not detect earlier corruption. This one-time verification can transfer the retained bytes again. Legacy ready files without a historical checksum are revalidated through the normal recovery path.
 
 Assembly uses a bounded buffer and retains a complete ready file until final publication and the `completed` CSV update succeed. This also lets a retry recover after a crash between publication and the final history update.
 

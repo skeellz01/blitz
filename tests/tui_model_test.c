@@ -20,6 +20,8 @@ int main(void) {
     CHECK(tui_filter_records(&snapshot, TUI_FAILED, indexes, &selection) == 1 && selection == 4);
     CHECK(tui_matches(DB_PAUSED, TUI_WAITING) && !tui_matches(DB_PAUSED, TUI_ACTIVE));
     CHECK(tui_matches(DB_ONGOING, TUI_ACTIVE) && tui_matches(DB_COMPLETED, TUI_COMPLETED));
+    CHECK(tui_matches(DB_NEEDS_ATTENTION, TUI_ATTENTION) && tui_matches(DB_CANCELED, TUI_ATTENTION));
+    CHECK(!tui_matches(DB_CANCELED, TUI_WAITING) && !tui_matches(DB_NEEDS_ATTENTION, TUI_WAITING));
     snapshot.count = 0;
     CHECK(tui_filter_records(&snapshot, TUI_ALL, indexes, &selection) == 0 && selection == 0);
     tui_rate_t rate = {0};

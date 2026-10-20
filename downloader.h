@@ -62,7 +62,7 @@ typedef struct {
 typedef enum {
     DOWNLOAD_NOTICE_COMPLETED, DOWNLOAD_NOTICE_ARMED, DOWNLOAD_NOTICE_DISARMED,
     DOWNLOAD_NOTICE_COUNTDOWN, DOWNLOAD_NOTICE_ACTION_ISSUED,
-    DOWNLOAD_NOTICE_ACTION_ACCEPTED, DOWNLOAD_NOTICE_ACTION_FAILED
+    DOWNLOAD_NOTICE_ACTION_ACCEPTED, DOWNLOAD_NOTICE_ACTION_FAILED, DOWNLOAD_NOTICE_NEEDS_ATTENTION
 } downloader_notice_kind_t;
 typedef struct {
     downloader_notice_kind_t kind;
@@ -91,6 +91,17 @@ int downloader_next_notice(downloader_t *context, downloader_notice_t *notice,
 int start_download(downloader_t *context, const char *url, uint64_t *out_id,
                    downloader_error_t *error);
 int resume_download(downloader_t *context, uint64_t id, downloader_error_t *error);
+typedef enum { DOWNLOAD_RECOVERY_REPLACE, DOWNLOAD_RECOVERY_RESTART, DOWNLOAD_RECOVERY_CANCEL } downloader_recovery_t;
+typedef struct {
+    uint64_t id, issue_revision;
+    downloader_recovery_t choice;
+    const char *replacement_url; // Required only for REPLACE; copied before return.
+} downloader_recovery_request_t;
+
+// Accept a decision for the displayed issue revision, not a later file version.
+// Network validation happens on a coordinator; failure never discards old parts.
+int downloader_resolve_issue(downloader_t *context, const downloader_recovery_request_t *request,
+                             downloader_error_t *error);
 int downloader_start_queue(downloader_t *context, downloader_error_t *error);
 // A snapshot owns its records and strings. Clear it before reusing the output.
 int downloader_history(downloader_t *context, downloader_snapshot_t *snapshot,

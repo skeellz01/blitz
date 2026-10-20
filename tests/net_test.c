@@ -98,6 +98,13 @@ static void test_full_downloads(const char *base) {
 }
 
 static void test_ranges(const char *base) {
+    // Reusing an error output must not carry a previous source-change category
+    // into an unrelated invalid argument failure.
+    FILE *invalid = temporary_file();
+    net_error_t previous = {.kind = NET_ERROR_SOURCE_CHANGED};
+    CHECK(net_download_range("http://127.0.0.1/unused", -1, 10, invalid, &previous) == -1);
+    CHECK(previous.kind == NET_ERROR_OTHER);
+    CHECK(fclose(invalid) == 0);
     const char *paths[] = {"/file", "/redirect", "/interim", "/no-length",
                            "/unknown-total", "/trailers"};
     char url[256];

@@ -2,7 +2,7 @@
 #define BLITZ_TUI_MODEL_H
 #include "downloader.h"
 
-typedef enum { TUI_ALL, TUI_ACTIVE, TUI_WAITING, TUI_COMPLETED, TUI_FAILED, TUI_FILTER_COUNT } tui_filter_t;
+typedef enum { TUI_ALL, TUI_ACTIVE, TUI_WAITING, TUI_COMPLETED, TUI_FAILED, TUI_ATTENTION, TUI_FILTER_COUNT } tui_filter_t;
 typedef struct {
     uint64_t id, attempt;
     struct { uint64_t ms; int64_t bytes; } samples[40];

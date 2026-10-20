@@ -3,6 +3,7 @@
 //
 
 #include "net.h"
+#include "hash.h"
 
 #include <curl/curl.h>
 #include <inttypes.h>
@@ -29,6 +30,8 @@ typedef struct {
     int accepts_body;
     int has_etag;
     char *etag;
+    char sha256[65];
+    int digest_seen;
 } response_t;
 
 typedef struct {
@@ -46,6 +49,9 @@ typedef struct {
     char *effective_url;
     const char *expected_etag;
     int64_t expected_total;
+    const char *expected_sha256;
+    int frozen;
+    net_error_kind_t failure_kind;
     char failure[256];
     char curl_error[CURL_ERROR_SIZE];
 } request_t;
@@ -55,6 +61,7 @@ static int net_initialized;
 
 static void clear_error(net_error_t *error) {
     if (error != NULL) {
+        error->kind = NET_ERROR_OTHER;
         error->http_status = 0;
         error->message[0] = '\0';
     }
@@ -62,6 +69,7 @@ static void clear_error(net_error_t *error) {
 
 static int report_error(net_error_t *error, long status, const char *message) {
     if (error != NULL) {
+        error->kind = NET_ERROR_OTHER;
         error->http_status = status;
         snprintf(error->message, sizeof(error->message), "%s", message);
     }
@@ -145,6 +153,50 @@ static int read_content_range(response_t *response, const char *value,
     return 0;
 }
 
+// Repr-Digest is a structured dictionary of byte sequences. We support SHA-256
+// and skip other algorithms, but never reinterpret Content-Digest on a range
+// response as the digest of the complete file.
+static int read_repr_digest(response_t *response, const char *value, const char *end) {
+    int entries = 0;
+    while (value < end) {
+        while (value < end && (*value == ' ' || *value == '\t')) value++;
+        const char *key = value;
+        if (value == end || !((*value >= 'a' && *value <= 'z') || *value == '*')) return -1;
+        while (value < end && ((*value >= 'a' && *value <= 'z') || (*value >= '0' && *value <= '9') ||
+               *value == '_' || *value == '-' || *value == '.' || *value == '*')) value++;
+        int sha256 = value - key == 7 && memcmp(key, "sha-256", 7) == 0;
+        if (end - value < 2 || *value++ != '=' || *value++ != ':') return -1;
+        const char *encoded = value;
+        while (value < end && *value != ':') {
+            unsigned char c = (unsigned char)*value;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=')) return -1;
+            value++;
+        }
+        if (value == end) return -1;
+        if (sha256) {
+            if (response->digest_seen || hash_sha256_base64(encoded, (size_t)(value - encoded), response->sha256) != 0) return -1;
+            response->digest_seen = 1;
+        }
+        value++; entries++;
+        while (value < end && (*value == ' ' || *value == '\t')) value++;
+        if (value < end && *value != ',' && *value != ';') return -1;
+        // Parameters do not change the digest. Respect quoted strings so a
+        // comma inside a parameter is not mistaken for the next algorithm.
+        int quoted = 0;
+        while (value < end && (quoted || *value != ',')) {
+            if (*value == '\"') quoted = !quoted;
+            else if (*value == '\\' && quoted && value + 1 < end) value++;
+            else if (!quoted && *value != ';' && *value != ' ' && *value != '\t' &&
+                     (unsigned char)*value < 0x20) return -1;
+            value++;
+        }
+        if (quoted) return -1;
+        if (value < end && ++value == end) return -1;
+    }
+    return entries ? 0 : -1;
+}
+
 static int finish_headers(request_t *request) {
     response_t *response = &request->response;
     response->headers_done = 1;
@@ -154,6 +206,11 @@ static int finish_headers(request_t *request) {
     if ((response->status >= 100 && response->status < 200 && response->status != 101) ||
         response->status == 301 || response->status == 302 ||
         response->status == 303 || response->status == 307 || response->status == 308) {
+        if (request->frozen) {
+            request->failure_kind = NET_ERROR_SOURCE_CHANGED;
+            request_failure(request, "The resolved download link changed during the request.");
+            return -1;
+        }
         return 0;
     }
 
@@ -163,6 +220,7 @@ static int finish_headers(request_t *request) {
         return -1;
     }
     if (response->status != 200 && response->status != 206) {
+        if (request->frozen && response->status == 412) request->failure_kind = NET_ERROR_SOURCE_CHANGED;
         request_failure(request, "The server returned an unexpected HTTP status.");
         return -1;
     }
@@ -172,8 +230,18 @@ static int finish_headers(request_t *request) {
     }
     if (request->expected_etag != NULL &&
         ((response->has_etag && (response->etag == NULL || strcmp(response->etag, request->expected_etag) != 0)) ||
-         response->total != request->expected_total)) {
+         (request->kind != NET_FULL && response->total != request->expected_total))) {
+        request->failure_kind = NET_ERROR_SOURCE_CHANGED;
         request_failure(request, "The remote file version or total size changed.");
+        return -1;
+    }
+
+    if (request->frozen && ((request->expected_sha256 != NULL && *request->expected_sha256 &&
+        *response->sha256 && strcmp(request->expected_sha256, response->sha256)) ||
+        (request->kind == NET_FULL && request->expected_total >= 0 && response->has_length &&
+         response->length != request->expected_total))) {
+        request->failure_kind = NET_ERROR_SOURCE_CHANGED;
+        request_failure(request, "The file size or whole-file checksum changed during the request.");
         return -1;
     }
 
@@ -195,6 +263,7 @@ static int finish_headers(request_t *request) {
         if (response->status != 206 || !response->has_range ||
             response->unsatisfied_range || response->range_start != request->start ||
             response->range_end != request->end) {
+            if (request->expected_etag != NULL) request->failure_kind = NET_ERROR_SOURCE_CHANGED;
             request_failure(request, "The server did not return the requested byte range.");
             return -1;
         }
@@ -240,8 +309,20 @@ static size_t read_headers(char *data, size_t size, size_t count, void *argument
     }
 
     response_t *response = &request->response;
-    // Trailers arrive after the body and must not replace validated metadata.
+    // Trailers cannot replace range/size/ETag metadata already used to accept
+    // body bytes. A representation digest is different: it can legitimately
+    // arrive at the end and will be verified before publication.
     if (response->headers_done) {
+        const char *colon = memchr(data, ':', (size_t)(end - data));
+        if (colon != NULL && text_equals(data, (size_t)(colon - data), "repr-digest")) {
+            const char *value = colon + 1;
+            while (value < end && (*value == ' ' || *value == '\t')) value++;
+            if (read_repr_digest(response, value, end) != 0) {
+                request->failure_kind = NET_ERROR_METADATA;
+                request_failure(request, "The server returned a malformed or conflicting SHA-256 Repr-Digest trailer.");
+                return 0;
+            }
+        }
         return length;
     }
     if (end == data) {
@@ -282,6 +363,12 @@ static size_t read_headers(char *data, size_t size, size_t count, void *argument
     } else if (text_equals(data, name_length, "content-encoding")) {
         if (!text_equals(value, (size_t) (end - value), "identity")) {
             response->encoded = 1;
+        }
+    } else if (text_equals(data, name_length, "repr-digest")) {
+        if (read_repr_digest(response, value, end) != 0) {
+            request->failure_kind = NET_ERROR_METADATA;
+            request_failure(request, "The server returned a malformed or conflicting SHA-256 Repr-Digest.");
+            return 0;
         }
     } else if (text_equals(data, name_length, "etag")) {
         if (response->has_etag) {
@@ -395,7 +482,7 @@ static int perform_request(const char *url, request_t *request, net_error_t *err
     SET_OPTION(CURLOPT_URL, url);
     SET_OPTION(CURLOPT_PROTOCOLS_STR, "http,https");
     SET_OPTION(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    SET_OPTION(CURLOPT_FOLLOWLOCATION, 1L);
+    SET_OPTION(CURLOPT_FOLLOWLOCATION, request->frozen ? 0L : 1L);
     SET_OPTION(CURLOPT_MAXREDIRS, 5L);
     SET_OPTION(CURLOPT_NOSIGNAL, 1L);
     SET_OPTION(CURLOPT_CONNECTTIMEOUT, 30L);
@@ -411,6 +498,11 @@ static int perform_request(const char *url, request_t *request, net_error_t *err
     SET_OPTION(CURLOPT_HEADERDATA, request);
     SET_OPTION(CURLOPT_WRITEFUNCTION, write_body);
     SET_OPTION(CURLOPT_WRITEDATA, request);
+    if (request->kind == NET_PROBE) {
+        headers = curl_slist_append(NULL, "Want-Repr-Digest: sha-256=10");
+        if (headers == NULL) { result = CURLE_OUT_OF_MEMORY; goto complete; }
+        SET_OPTION(CURLOPT_HTTPHEADER, headers);
+    }
     if (request->expected_etag != NULL) {
         size_t length = strlen(request->expected_etag);
         char *header = length <= SIZE_MAX - 11 ? malloc(length + 11) : NULL;
@@ -418,7 +510,7 @@ static int perform_request(const char *url, request_t *request, net_error_t *err
             result = CURLE_OUT_OF_MEMORY;
             goto complete;
         }
-        snprintf(header, length + 11, "If-Range: %s", request->expected_etag);
+        snprintf(header, length + 11, request->kind == NET_FULL ? "If-Match: %s" : "If-Range: %s", request->expected_etag);
         headers = curl_slist_append(NULL, header);
         free(header);
         if (headers == NULL) {
@@ -465,7 +557,9 @@ complete:
             message = request->curl_error[0] != '\0' ? request->curl_error :
                       curl_easy_strerror(result);
         }
-        return report_error(error, request->response.status, message);
+        int reported = report_error(error, request->response.status, message);
+        if (error != NULL) error->kind = request->failure_kind;
+        return reported;
     }
     if (!request->response.accepts_body) {
         return report_error(error, request->response.status,
@@ -552,6 +646,7 @@ int net_get_resource_info(const char *url, net_resource_info_t *info, net_error_
     if (result == 0) {
         info->effective_url = request.effective_url;
         info->etag = request.response.etag;
+        memcpy(info->sha256, request.response.sha256, sizeof(info->sha256));
         info->file.supports_ranges = request.response.status == 206;
         info->file.size = request.response.status == 206 || request.response.status == 416 ?
                           request.response.total : request.response.has_length ? request.response.length : -1;
@@ -587,11 +682,37 @@ int net_download_range_guarded_progress(const char *effective_url, const char *e
     request.output = output;
     request.start = start;
     request.end = end;
+    request.frozen = 1;
     request.expected_etag = etag;
     request.expected_total = total_size;
     request.progress = progress;
     request.progress_argument = argument;
     int result = perform_request(effective_url, &request, error);
+    free(request.response.etag);
+    return result;
+}
+
+int net_download_file_checked(const char *effective_url, const char *etag, int64_t size,
+    const char *sha256, FILE *output, net_progress_fn progress, void *argument,
+    char server_sha256[65], net_error_t *error) {
+    size_t length = etag != NULL ? strlen(etag) : 0;
+    if (size < -1 || (sha256 != NULL && *sha256 && !hash_sha256_valid(sha256)))
+        return report_error(error, 0, "Invalid full-file size or SHA-256.");
+    if (length) {
+        if (length < 2 || etag[0] != '"' || etag[length - 1] != '"')
+            return report_error(error, 0, "A strong ETag is required for If-Match.");
+        for (size_t i = 1; i + 1 < length; i++)
+            if ((unsigned char)etag[i] < 0x21 || etag[i] == '"' || etag[i] == 0x7f)
+                return report_error(error, 0, "The ETag is invalid.");
+    }
+    request_t request = {0};
+    request.kind = NET_FULL; request.frozen = 1;
+    request.output = output; request.expected_total = size;
+    request.expected_etag = etag != NULL && *etag ? etag : NULL;
+    request.expected_sha256 = sha256;
+    request.progress = progress; request.progress_argument = argument;
+    int result = perform_request(effective_url, &request, error);
+    if (result == 0 && server_sha256 != NULL) memcpy(server_sha256, request.response.sha256, 65);
     free(request.response.etag);
     return result;
 }
