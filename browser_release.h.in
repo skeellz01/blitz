@@ -1,0 +1,3 @@
+// Store IDs are release inputs. An empty ID keeps guided local setup available.
+#define BLITZ_CHROME_EXTENSION_ID "@BLITZ_CHROME_EXTENSION_ID@"
+#define BLITZ_EDGE_EXTENSION_ID "@BLITZ_EDGE_EXTENSION_ID@"

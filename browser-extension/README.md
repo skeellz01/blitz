@@ -12,9 +12,18 @@ cmake --build build --parallel
 cmake --build build --target browser_extension_package
 ```
 
-1. Open `chrome://extensions` (or your browser's extensions page), enable **Developer mode**, choose **Load unpacked**, and select the repository's `browser-extension` directory. Alternatively, extract `build/blitz-browser-extension.zip` and load that directory.
-2. Copy the extension ID shown on its card.
-3. Register the native host for your user account:
+1. Run Blitz, press **b** in the dashboard or choose **Browser integration** in the console, and select your installed browser.
+2. Choose **Add extension**. Blitz registers its native host for the current user and opens the selected browser. Python and administrator access are unnecessary.
+3. For local builds, enable **Developer mode**, choose **Load unpacked**, and select the bundled `browser-extension` folder Blitz opens. The public manifest key keeps its ID stable across folders, so no ID copying is required. For a release with a store listing, approve installation on the store page instead.
+4. Open the Blitz popup and select **Reconnect**. Success shows **Blitz connected**.
+
+The setup screen reports **Bridge configured** after registration; opening a browser alone does not prove the extension is connected. **Open browser** retries a failed launch. If another queue is already configured, **Use this queue** explicitly switches browser downloads to the current Blitz data directory. Other registered origins are retained.
+
+The normal build bundles extension assets beside Blitz; `cmake --install build --prefix YOUR_PREFIX` installs them under `share/blitz/browser-extension` with both executables in `bin`. Keep the installed extension folder available after loading it. Moving a previously loaded unpacked folder requires loading it again and repeating setup.
+
+### Advanced developer registration
+
+The original Python installer remains available for custom profiles, nonstandard browser locations, and explicit IDs. Load the source extension or an extracted `build/blitz-browser-extension.zip`, copy its ID from the extensions page, then run:
 
 ```sh
 python3 browser-extension/install.py install \
@@ -32,7 +41,7 @@ Optional installer arguments:
 - `--downloads-dir /absolute/path`: set the background service's session directory override. Stop an existing service before changing its override.
 - `--browser-config-dir /absolute/path`: register in a custom browser user-data/config directory on macOS/Linux. Specify one browser per invocation. For nonstandard browser channels, use the channel's actual native-host lookup location.
 
-The installer writes per-user native-host manifests and a shared `browser-bridge.json` in Blitz's platform-default data directory. Windows registration uses HKCU; administrator access is unnecessary. Only explicit extension origins are allowed. Reloading an unpacked extension from a different directory may change its ID; register its new ID before testing again.
+Setup writes per-user native-host manifests and a shared `browser-bridge.json` in Blitz's platform-default data directory. Windows registration uses HKCU; administrator access is unnecessary. Only explicit extension origins are allowed. Custom extensions without the bundled public key may change ID when moved; register their new IDs before testing again.
 
 Open the extension popup and select **Reconnect**. A successful connection starts Blitz automatically. Right-click a public download link and choose **Download with Blitz**, or initiate a normal browser download with automatic capture enabled.
 
@@ -85,4 +94,10 @@ The suite exercises actual framed native messages, startup races, shared termina
 
 An optional real-browser check is available as `node tests/browser_smoke.mjs build/blitz build/blitz-native-host`. It requires Playwright and a compatible Chromium test build; set `BLITZ_PLAYWRIGHT_MODULE` to the Playwright module and `BLITZ_CHROMIUM_EXECUTABLE` to the browser binary when they are outside the normal package/cache locations. The test uses a temporary home/profile, verifies a real native handoff and downloaded bytes, and saves `build/blitz-extension-popup.png`. This has been run successfully with Chromium on macOS; Chrome, Brave, Edge, Linux, and Windows still need their own real-browser checks.
 
-CI builds and runs tests on macOS, Linux, and Windows. Real-browser installation and download smoke checks must still be performed for each browser/OS combination before a release. Browser stores, enterprise policy deployment, Snap/Flatpak browser confinement, and automatic extension installation are outside this first version.
+CI builds and runs tests on macOS, Linux, and Windows. Real-browser installation and download smoke checks must still be performed for each browser/OS combination before a release. Enterprise policy deployment and Snap/Flatpak browser confinement remain outside this version.
+
+### Store releases
+
+Release builds can set `-DBLITZ_CHROME_EXTENSION_ID=YOUR_PUBLISHED_ID` and/or `-DBLITZ_EDGE_EXTENSION_ID=YOUR_PUBLISHED_ID`. IDs must contain exactly 32 letters a–p and identify published, verified listings. Chrome, Chromium, and Brave use the Chrome Web Store ID; Edge uses its own Add-ons ID. Empty IDs retain local setup. Blitz constructs the official listing URL, registers its explicit origin, and leaves installation approval to the browser. Publishing and store review happen separately; this repository does not contain live listing IDs.
+
+The service greeting advertises supported terminal operations without changing protocol version 1. Legacy services remain readable, but Blitz offers a checkpointed restart before enabling Space pause/resume. Browser `ping` and handoff framing remain compatible.

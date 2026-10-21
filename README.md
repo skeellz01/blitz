@@ -82,6 +82,7 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 | Tab / Shift-Tab | Change filter |
 | Enter | Open / close scrollable download details |
 | Space | Pause / resume the highlighted queued, active, or paused download |
+| b | Browser integration: register the bridge and open extension installation |
 | Esc | Close the current dialog, including download details |
 | n | Add a URL |
 | s | Start the queue |
@@ -96,6 +97,8 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. A new service starts with the manual queue stopped; captured browser jobs can start independently. Reopening the interface attaches to the current service state.
 
 Space pauses the highlighted download after its current requests finish and checkpoints are saved. A second press resumes that job when a slot is available, even with the manual queue stopped; other waiting jobs keep waiting. Paused downloads stay paused until explicitly resumed or the whole queue is started with `s`. Use `r` for failures and file-change recovery. Space still types spaces in form fields.
+
+An older background service can remain running after rebuilding Blitz. Blitz detects missing pause support and offers **Restart service**, also available in Settings and as console option `9`. Restart finishes current requests and saves checkpoints before launching the current executable with the same queue and directory override. Active jobs stay paused until explicitly resumed; declining keeps the existing service running. Other attached clients may disconnect during replacement.
 
 Press `c` on the dashboard (or enter `c` at the console menu) to clear completed entries across all filters. Queued, active, paused, failed, and canceled downloads stay in the list. Downloaded files remain on disk, and cleared entries stay hidden after reopening. Retained `cleared` records reserve their job IDs so future downloads cannot reuse old checkpoint folders. Clearing also disables any on-complete action. The shortcut does not run while typing in a dialog; Ctrl-C still quits.
 
@@ -200,6 +203,8 @@ I wanted to build my own downloader and understand what goes on behind it: makin
 ### Browser integration and background lifecycle
 
 See [browser-extension/README.md](browser-extension/README.md) for Chrome, Chromium, Brave, and Edge setup, per-user native-host registration, permissions, and recovery behavior.
+
+Press `b` in the dashboard or choose **Browser integration** in the console, select a browser, and choose **Add extension**. Blitz registers its native host without Python or administrator access. Current builds open guided local setup: enable Developer mode, choose Load unpacked, and select the bundled folder Blitz opens. Published releases can instead open the browser's store listing for installation approval. The extension popup's **Reconnect** action verifies the connection.
 
 Ordinary `blitz` startup now attaches to or starts the background service. Exiting its TUI/console detaches while downloads continue. Use `blitz --stop-service` to checkpoint and stop, or `blitz --standalone` for the original exclusive pause-on-exit lifecycle. Custom instances use the same `--data-dir` for startup, viewing, and shutdown. Do not run a standalone owner against an active service's history.
 

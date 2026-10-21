@@ -9,6 +9,7 @@
 #include "client.h"
 #include "console.h"
 #include "service.h"
+#include "browser.h"
 #ifdef BLITZ_HAS_TUI
 #include "tui.h"
 #endif
@@ -126,6 +127,71 @@ static int settings_menu(blitz_client_t *context) {
     settings_clear(&settings);
     free(override);
     free(choice);
+    return read;
+}
+
+static int restart_service_menu(blitz_client_t *context) {
+    if (!client_is_remote(context)) { puts("Standalone mode has no background service to restart."); return 1; }
+    puts("Restart service finishes current requests and saves checkpoints. Active downloads stay paused.");
+    puts("Other attached clients may disconnect. Press Space after restarting to resume a selected download.");
+    char *answer = NULL;
+    int read = read_line("Restart background service? [y/N]: ", &answer);
+    int confirmed = read > 0 && (!strcmp(answer, "y") || !strcmp(answer, "Y"));
+    free(answer);
+    while (confirmed) {
+        downloader_error_t error = {0};
+        puts("Finishing requests and saving checkpoints. Please wait...");
+        fflush(stdout);
+        if (!client_restart_service(context, &error)) {
+            puts("Service updated. Active downloads are paused until explicitly resumed.");
+            break;
+        }
+        fprintf(stderr, "%s\n", error.message);
+        answer = NULL;
+        read = read_line("Retry Restart service? [y/N]: ", &answer);
+        confirmed = read > 0 && (!strcmp(answer, "y") || !strcmp(answer, "Y"));
+        free(answer);
+    }
+    return read;
+}
+
+static int browser_menu(blitz_client_t *context) {
+    browser_setup_t setup = {0};
+    downloader_error_t error = {0};
+    if (browser_setup_open_client(context, &setup, &error)) { fprintf(stderr, "%s\n", error.message); return 1; }
+    browser_t browser = BROWSER_CHROME;
+    for (unsigned i = 0; i < BROWSER_COUNT; i++)
+        if (setup.browsers[i]) { browser = (browser_t)i; break; }
+    int read = 1, registered = 0;
+    for (;;) {
+        puts("\nBrowser integration");
+        for (unsigned i = 0; i < BROWSER_COUNT; i++)
+            printf("%u. %s%s%s\n", i + 1, browser_name((browser_t)i), setup.browsers[i] ? "" : " (not found)", i == (unsigned)browser ? " [selected]" : "");
+        if (browser_store_url(browser)) puts("Approve installation on the store page, then open the Blitz extension popup.");
+        else printf("Enable Developer mode, choose Load unpacked, and select:\n%s\n", setup.extension_directory);
+        puts("Open the Blitz popup and select Reconnect to confirm Blitz connected.");
+        if (setup.conflicting_queue) printf("Browser downloads currently use: %s\nUse this queue switches them to: %s\n", setup.previous_directory, setup.data_directory);
+        puts(setup.conflicting_queue ? "5. Use this queue and open browser" : "5. Add extension");
+        puts("6. Open browser again\n7. Back");
+        char *choice = NULL;
+        read = read_line("Browser setup choice: ", &choice);
+        if (read <= 0 || !strcmp(choice, "7")) { free(choice); break; }
+        if (strlen(choice) == 1 && choice[0] >= '1' && choice[0] <= '4') {
+            browser = (browser_t)(choice[0] - '1'); registered = 0;
+        } else if (!strcmp(choice, "5")) {
+            if (browser_setup_register(&setup, browser, setup.conflicting_queue, NULL, &error)) fprintf(stderr, "%s\n", error.message);
+            else {
+                registered = 1;
+                puts("Bridge configured - finish installation in your browser.");
+                if (browser_setup_launch(&setup, browser, NULL, &error)) fprintf(stderr, "%s\n", error.message);
+            }
+        } else if (!strcmp(choice, "6")) {
+            if (!registered) puts("Choose Add extension to register the bridge first.");
+            else if (browser_setup_launch(&setup, browser, NULL, &error)) fprintf(stderr, "%s\n", error.message);
+        } else puts("Choose a browser or setup action from 1 to 7.");
+        free(choice);
+    }
+    browser_setup_clear(&setup);
     return read;
 }
 
@@ -277,6 +343,7 @@ static int run(int argc, char **argv) {
     console_events.context = context;
     puts("Blitz: 3 active downloads, up to 10 workers per file.");
     puts("Manual jobs wait until you choose Start queue. Captured browser jobs start automatically.");
+    if (!client_supports_pause(context)) puts("The background service needs updating for Space pause / resume. Choose 9. Restart service.");
     int exit_status = EXIT_SUCCESS;
     for (;;) {
         downloader_snapshot_t history = {0};
@@ -292,7 +359,7 @@ static int run(int argc, char **argv) {
             break;
         }
         printf("\nActive: %zu/3 | Queue: %s\n", history.active, history.queue_running ? "running" : "stopped");
-        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\nc. Clear completed entries (keep files)");
+        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\n9. Restart service\nb. Browser integration\nc. Clear completed entries (keep files)");
         char *choice = NULL;
         int read = read_line("Choice: ", &choice);
         if (read <= 0) {
@@ -358,11 +425,13 @@ static int run(int argc, char **argv) {
         } else if (strcmp(choice, "8") == 0) {
             if (client_disable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else puts("On-complete action disabled.");
-        } else if (strcmp(choice, "c") == 0) {
+        } else if (strcmp(choice, "9") == 0) read = restart_service_menu(context);
+        else if (strcmp(choice, "b") == 0) read = browser_menu(context);
+        else if (strcmp(choice, "c") == 0) {
             size_t cleared = 0;
             if (client_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else printf("Cleared %zu completed entries. Files kept. On-complete action disabled.\n", cleared);
-        } else puts("Choose a menu number from 1 to 8, or c to clear the queue list.");
+        } else puts("Choose a menu number from 1 to 9, b for browser integration, or c to clear the queue list.");
         free(choice);
         downloader_snapshot_clear(&history);
         if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }

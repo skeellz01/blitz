@@ -6,6 +6,7 @@
 #include "tui.h"
 #include "tui_model.h"
 #include "file.h"
+#include "browser.h"
 #include <notcurses/notcurses.h>
 #include <inttypes.h>
 #include <locale.h>
@@ -35,7 +36,7 @@
 #define GREEN   0x65d6a4u
 #define RED     0xf38b97u
 
-typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ENABLE_ACTION, D_RECOVERY, D_LINK } dialog_t;
+typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ENABLE_ACTION, D_RECOVERY, D_LINK, D_BROWSER, D_SERVICE } dialog_t;
 typedef struct { int y, x, w; uint32_t key; } hit_t;
 typedef struct {
     blitz_client_t *context;
@@ -51,6 +52,9 @@ typedef struct {
     int focus, detail_scroll, rows, cols, list_width, list_height, quitting, small_quit;
     int modal_y, modal_x, modal_h, modal_w, ascii;
     settings_t settings;
+    browser_setup_t browser_setup;
+    browser_t browser;
+    int browser_registered, service_unavailable;
     db_record_t recovery_record; // Owned copy pins the displayed issue revision.
     char *override;
     char *draft; // Authoritative UTF-8 input; the reader holds only its viewport.
@@ -248,13 +252,14 @@ static void close_dialog(ui_t *u) {
     destroy_modal(u); u->dialog = D_NONE; u->focus = 0; u->dialog_error[0] = 0;
     db_record_clear(&u->recovery_record);
     settings_clear(&u->settings); free(u->override); u->override = NULL;
+    browser_setup_clear(&u->browser_setup); u->browser_registered = 0;
     free(u->draft); u->draft = NULL; u->input_cursor = u->input_view = 0;
 }
 
 static int create_modal(ui_t *u) {
     if (u->dialog == D_NONE || u->cols < 80 || u->rows < 24) return 0;
     u->modal_w = u->cols > 100 ? 86 : u->cols - 8;
-    u->modal_h = u->dialog == D_RECOVERY ? 22 : u->dialog == D_SETTINGS ? 20 : u->dialog == D_HELP || u->dialog == D_DETAILS ? u->rows - 6 : (u->dialog == D_ADD || u->dialog == D_LINK) ? 15 : 12;
+    u->modal_h = u->dialog == D_RECOVERY || u->dialog == D_SETTINGS ? 22 : u->dialog == D_BROWSER ? 20 : u->dialog == D_HELP || u->dialog == D_DETAILS ? u->rows - 6 : (u->dialog == D_ADD || u->dialog == D_LINK) ? 15 : 12;
     if (u->modal_h > 28) u->modal_h = 28;
     u->modal_y = (u->rows - u->modal_h) / 2;
     u->modal_x = (u->cols - u->modal_w) / 2;
@@ -279,6 +284,15 @@ static int create_modal(ui_t *u) {
 static int open_dialog(ui_t *u, dialog_t dialog) {
     close_dialog(u); u->dialog = dialog; u->detail_scroll = 0;
     if (dialog == D_QUIT || dialog == D_ENABLE_ACTION) u->focus = 0; // Stay/cancel is selected.
+    if (dialog == D_BROWSER) {
+        downloader_error_t e = {0};
+        if (browser_setup_open_client(u->context, &u->browser_setup, &e)) {
+            close_dialog(u); notify_ui(u, e.message, RED); return 0;
+        }
+        u->browser = BROWSER_CHROME;
+        for (unsigned i = 0; i < BROWSER_COUNT; i++)
+            if (u->browser_setup.browsers[i]) { u->browser = (browser_t)i; break; }
+    }
     if (dialog == D_SETTINGS || dialog == D_ENABLE_ACTION) {
         downloader_error_t e = {0};
         if (client_get_settings(u->context, &u->settings, &u->override, &e) != 0) {
@@ -556,7 +570,7 @@ static void draw_modal(ui_t *u) {
     if (!u->modal) return;
     struct ncplane *p = u->modal;
     int w = u->modal_w, h = u->modal_h;
-    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ENABLE ON-COMPLETE ACTION", "DOWNLOAD RECOVERY", "REPLACEMENT LINK"};
+    const char *titles[] = {"", "NEW DOWNLOAD", "SETTINGS", "KEYBOARD & MOUSE", "DOWNLOAD DETAILS", "PAUSE & EXIT", "ENABLE ON-COMPLETE ACTION", "DOWNLOAD RECOVERY", "REPLACEMENT LINK", "BROWSER INTEGRATION", "RESTART BACKGROUND SERVICE"};
     box(u, p, 0, 0, h, w, titles[u->dialog]);
     text(u, p, 1, w - 12, 10, MUTED, PANEL, "Esc  Close");
     if (u->dialog == D_RECOVERY) {
@@ -609,13 +623,45 @@ static void draw_modal(ui_t *u) {
         if (u->override && *u->override)
             fmt(u, p, 13, 3, w - 6, AMBER, PANEL, "Session override: %s", u->override);
         else text(u, p, 13, 3, w - 6, MUTED, PANEL, "Directory changes apply only to newly added downloads.");
-        button(u, p, 16, 3, "Save settings", u->focus == 3, (UI_BUTTON_BASE + 3));
-        button(u, p, 16, 25, "Cancel", u->focus == 4, (UI_BUTTON_BASE + 4));
+        button(u, p, 15, 3, "Browser integration", u->focus == 5, UI_BUTTON_BASE + 5);
+        if (client_is_remote(u->context)) button(u, p, 15, 30, "Restart service", u->focus == 6, UI_BUTTON_BASE + 6);
+        button(u, p, 18, 3, "Save settings", u->focus == 3, (UI_BUTTON_BASE + 3));
+        button(u, p, 18, 25, "Cancel", u->focus == 4, (UI_BUTTON_BASE + 4));
+    } else if (u->dialog == D_BROWSER) {
+        browser_setup_t *s = &u->browser_setup;
+        button(u, p, 3, 3, browser_name(u->browser), u->focus == 0, UI_BUTTON_BASE);
+        text(u, p, 4, 3, w - 6, MUTED, PANEL, s->browsers[u->browser] ? "Enter/Space cycles browsers. Setup applies only to the selected browser." : "Browser not found. Choose another installed browser.");
+        text(u, p, 6, 3, w - 6, u->browser_registered ? GREEN : WHITE, PANEL, u->browser_registered ?
+            "Bridge configured - finish installation in your browser." : "Blitz registers its bridge automatically for your user account.");
+        if (browser_store_url(u->browser)) {
+            text(u, p, 8, 3, w - 6, WHITE, PANEL, "Add extension opens the store page in the selected browser.");
+            text(u, p, 9, 3, w - 6, MUTED, PANEL, "Approve installation there, then open the Blitz extension popup.");
+        } else {
+            text(u, p, 8, 3, w - 6, WHITE, PANEL, "1. Enable Developer mode on the browser's extensions page.");
+            text(u, p, 9, 3, w - 6, WHITE, PANEL, "2. Choose Load unpacked and select the folder Blitz opens:");
+            wrap(u, p, 10, 3, w - 6, 10, 11, CYAN, s->extension_directory);
+        }
+        text(u, p, 12, 3, w - 6, MUTED, PANEL, "Open the Blitz popup; Reconnect confirms Blitz connected.");
+        if (s->conflicting_queue) {
+            text(u, p, 13, 3, w - 6, AMBER, PANEL, "Browser downloads currently use another queue:");
+            text(u, p, 14, 3, w - 6, AMBER, PANEL, s->previous_directory);
+            text(u, p, 15, 3, w - 6, AMBER, PANEL, "Use this queue switches browser downloads to this Blitz session.");
+        }
+        button(u, p, 16, 3, s->conflicting_queue ? "Use this queue" : "Add extension", u->focus == 1, UI_BUTTON_BASE + 1);
+        button(u, p, 16, 25, "Open browser", u->focus == 2, UI_BUTTON_BASE + 2);
+        button(u, p, 16, 45, "Close", u->focus == 3, UI_BUTTON_BASE + 3);
+    } else if (u->dialog == D_SERVICE) {
+        text(u, p, 3, 3, w - 6, AMBER, PANEL, "Update the background service to enable Space pause / resume.");
+        text(u, p, 5, 3, w - 6, WHITE, PANEL, "Current requests finish and checkpoints are saved before restarting.");
+        text(u, p, 6, 3, w - 6, MUTED, PANEL, "Active downloads stay paused. Other attached clients may disconnect.");
+        text(u, p, 7, 3, w - 6, MUTED, PANEL, "After restarting, press Space on a download to resume it.");
+        button(u, p, 9, 3, u->service_unavailable ? "Detach" : "Keep connected", u->focus == 0, UI_BUTTON_BASE);
+        button(u, p, 9, 25, "Restart service", u->focus == 1, UI_BUTTON_BASE + 1);
     } else if (u->dialog == D_HELP) {
         const char *lines[] = {
             "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open / close details",
             "ACTIONS", "Space  Pause / resume    r  Retry / resume", "n  Add URL    s  Start queue    ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
-            "c  Clear completed      q  Quit   Esc Close dialog", "Mouse: click filters, downloads and buttons; wheel scrolls.",
+            "c  Clear completed   b  Browser setup   q  Quit   Esc Close", "Mouse: click filters, downloads and buttons; wheel scrolls.",
             "FORMS", "Tab selects fields/buttons. Enter activates. Esc discards.",
             "In the URL field, Enter queues; Ctrl-S adds and starts.", "Global shortcuts stay out of your typed URLs and paths."};
         for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
@@ -707,12 +753,15 @@ static int draw(ui_t *u) {
     db_record_t *current = selected(u);
     const downloader_progress_t *current_progress = current ? progress(u, current->id) : NULL;
     const char *pause_shortcut = current && (current->status == DB_PAUSED || (current_progress && current_progress->pause_requested)) ? "Space Resume" : "Space Pause";
-    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "c Clear", u->cols < 110 ? ", Set" : ", Settings", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
-    const uint32_t keys[] = {'n','s',' ','c',',','a',NCKEY_F08,'?','q'};
+    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "c Clear", u->cols < 110 ? ", Set" : ", Settings", "b Browser", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
+    const uint32_t keys[] = {'n','s',' ','c',',','b','a',NCKEY_F08,'?','q'};
     x = 3;
+    int shortcut_row = u->rows - 2;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        int w = (int)strlen(shortcuts[i]); text(u, u->screen, u->rows - 1, x, w, CYAN, BG, shortcuts[i]);
-        if (u->dialog == D_NONE || keys[i] == NCKEY_F08) hit(u, u->rows - 1, x, w, keys[i]);
+        int w = (int)strlen(shortcuts[i]);
+        if (x + w > u->cols - 2) { x = 3; shortcut_row = u->rows - 1; }
+        text(u, u->screen, shortcut_row, x, w, CYAN, BG, shortcuts[i]);
+        if (u->dialog == D_NONE || keys[i] == NCKEY_F08) hit(u, shortcut_row, x, w, keys[i]);
         x += w + (u->cols < 110 ? 1 : 2);
     }
     if (!u->reader) notcurses_cursor_disable(u->nc);
@@ -785,6 +834,8 @@ static int activate(ui_t *u, int focus) {
         else notify_ui(u, "Download added. Press s to start if the queue is stopped.", CYAN);
     } else if (u->dialog == D_SETTINGS) {
         if (focus == 4) { close_dialog(u); return 0; }
+        if (focus == 5) return open_dialog(u, D_BROWSER);
+        if (focus == 6) return open_dialog(u, D_SERVICE);
         if (focus == 1) {
             settings_t defaults = {0}; settings_error_t detail = {0};
             if (settings_defaults(&defaults, &detail)) { snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", detail.message); return 0; }
@@ -801,6 +852,33 @@ static int activate(ui_t *u, int focus) {
             snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
         }
         close_dialog(u); notify_ui(u, "Settings saved. New jobs use the effective directory. On-complete action disabled.", CYAN);
+    } else if (u->dialog == D_BROWSER) {
+        if (focus == 0) { u->browser = (browser_t)((u->browser + 1) % BROWSER_COUNT); u->browser_registered = 0; return 0; }
+        if (focus == 3) { close_dialog(u); return 0; }
+        if (focus == 1) {
+            if (browser_setup_register(&u->browser_setup, u->browser, u->browser_setup.conflicting_queue, NULL, &error)) {
+                snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
+            }
+            u->browser_registered = 1;
+        }
+        if (!u->browser_registered) snprintf(u->dialog_error, sizeof(u->dialog_error), "Choose Add extension to register the bridge first.");
+        else if (browser_setup_launch(&u->browser_setup, u->browser, NULL, &error))
+            snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
+    } else if (u->dialog == D_SERVICE) {
+        if (focus == 0) { if (u->service_unavailable) u->quitting = 1; else close_dialog(u); return 0; }
+        snprintf(u->dialog_error, sizeof(u->dialog_error), "Finishing requests and saving checkpoints. Please wait...");
+        draw(u);
+        if (client_restart_service(u->context, &error)) {
+            downloader_snapshot_t state = {0};
+            u->service_unavailable = client_history(u->context, &state, NULL) != 0;
+            downloader_snapshot_clear(&state);
+            snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
+        } else {
+            u->service_unavailable = 0;
+            memset(u->rates, 0, sizeof(u->rates));
+            close_dialog(u);
+            notify_ui(u, "Service updated. Active downloads are paused; press Space to resume the selected job.", CYAN);
+        }
     } else if (u->dialog == D_QUIT) {
         if (focus == 1) u->quitting = 1; else close_dialog(u);
     } else if (u->dialog == D_ENABLE_ACTION) {
@@ -846,8 +924,8 @@ static int handle_input(ui_t *u, ncinput *in) {
         return 0;
     }
     if (u->dialog != D_NONE) {
-        if (key >= (UI_BUTTON_BASE + 0) && key <= (UI_BUTTON_BASE + 4)) { u->focus = (int)(key - UI_BUTTON_BASE); return activate(u, u->focus); }
-        if (key == NCKEY_ESC) { close_dialog(u); return 0; }
+        if (key >= (UI_BUTTON_BASE + 0) && key <= (UI_BUTTON_BASE + 6)) { u->focus = (int)(key - UI_BUTTON_BASE); return activate(u, u->focus); }
+        if (key == NCKEY_ESC) { if (u->service_unavailable) u->quitting = 1; else close_dialog(u); return 0; }
         if (u->dialog == D_DETAILS) {
             if (key == NCKEY_ENTER || key == '\r' || key == '\n') close_dialog(u);
             else if (key == NCKEY_DOWN || key == 'j' || key == NCKEY_SCROLL_DOWN) { if (u->detail_scroll < 4096) u->detail_scroll++; }
@@ -855,10 +933,10 @@ static int handle_input(ui_t *u, ncinput *in) {
             return 0;
         }
         if (key == NCKEY_TAB) {
-            int count = (u->dialog == D_ADD || u->dialog == D_RECOVERY) ? 4 : u->dialog == D_LINK ? 3 : u->dialog == D_SETTINGS ? 5 : u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION ? 2 : 1;
+            int count = (u->dialog == D_ADD || u->dialog == D_RECOVERY || u->dialog == D_BROWSER) ? 4 : u->dialog == D_LINK ? 3 : u->dialog == D_SETTINGS ? (client_is_remote(u->context) ? 7 : 6) : u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION || u->dialog == D_SERVICE ? 2 : 1;
             u->focus = (u->focus + (ncinput_shift_p(in) ? count - 1 : 1)) % count; return 0;
         }
-        if ((key == NCKEY_LEFT || key == NCKEY_RIGHT) && !u->reader && (u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION)) { u->focus = !u->focus; return 0; }
+        if ((key == NCKEY_LEFT || key == NCKEY_RIGHT) && !u->reader && (u->dialog == D_QUIT || u->dialog == D_ENABLE_ACTION || u->dialog == D_SERVICE)) { u->focus = !u->focus; return 0; }
         if (key == NCKEY_ENTER || key == '\r' || key == '\n')
             return activate(u, u->reader && u->focus == 0 ? ((u->dialog == D_ADD || u->dialog == D_LINK) ? 1 : 3) : u->focus);
         if (u->dialog == D_ADD && ((ncinput_ctrl_p(in) && key == 's') || key == 19)) return activate(u, 2);
@@ -886,6 +964,7 @@ static int handle_input(ui_t *u, ncinput *in) {
         if (in->evtype == NCTYPE_REPEAT) return 0;
         db_record_t *r = selected(u);
         if (!r) notify_ui(u, "Select a download to pause / resume.", AMBER);
+        else if (!client_supports_pause(u->context)) return open_dialog(u, D_SERVICE);
         else {
             downloader_error_t e = {0}; int paused = 0;
             int result = client_toggle_pause(u->context, r->id, &paused, &e);
@@ -895,6 +974,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     }
     else if (key == 'n') return open_dialog(u, D_ADD);
     else if (key == ',') return open_dialog(u, D_SETTINGS);
+    else if (key == 'b') return open_dialog(u, D_BROWSER);
     else if (key == '?') return open_dialog(u, D_HELP);
     else if (key == 'a') return open_dialog(u, D_ENABLE_ACTION);
     else if (key == 'q' || key == 3 || (ncinput_ctrl_p(in) && key == 'c')) {
@@ -981,10 +1061,11 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
     notcurses_cursor_disable(u.nc);
     int result = 0;
     uint64_t next_refresh = 0;
-    while (!u.quitting) {
+    if (!client_supports_pause(context) && open_dialog(&u, D_SERVICE)) result = -1;
+    while (!u.quitting && !result) {
         if (interrupted) { u.quitting = 1; break; }
         uint64_t now = actions_monotonic_ms();
-        if (now >= next_refresh) {
+        if (now >= next_refresh && !u.service_unavailable) {
             if (refresh(&u, error)) { result = -1; break; }
             u.frame++; next_refresh = now + 100;
         }

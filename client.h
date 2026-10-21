@@ -6,6 +6,9 @@
 typedef struct blitz_client blitz_client_t;
 void client_set_standalone(int standalone);
 int client_is_remote(const blitz_client_t *client);
+int client_supports_pause(const blitz_client_t *client);
+const char *client_data_directory(const blitz_client_t *client);
+int client_restart_service(blitz_client_t *client, downloader_error_t *error);
 int client_open(const downloader_config_t *config, blitz_client_t **client, downloader_error_t *error);
 int client_open_with_services(const downloader_config_t *config, const downloader_services_t *services,
                               blitz_client_t **client, downloader_error_t *error);

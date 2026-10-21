@@ -173,6 +173,8 @@ static int process(service_t *s, const cJSON *j, cJSON *out, downloader_error_t 
         thread_sync_lock(s->sync);
         bj_u64(out, "notice_cursor", s->sequence);
         thread_sync_unlock(s->sync);
+        const char *operations[] = {"toggle_pause", "clear"};
+        cJSON_AddItemToObject(out, "operations", cJSON_CreateStringArray(operations, 2));
         return rc;
     }
     if (!strcmp(op, "prepare") || !strcmp(op, "commit") || !strcmp(op, "abort") || !strcmp(op, "lookup")) {
@@ -424,4 +426,46 @@ int blitz_service_stop(const downloader_config_t *cfg, downloader_error_t *e) {
     }
     free(dir);
     return fail(e, "Service is still checkpointing; shutdown has been requested.");
+}
+
+// Hold the launcher lock across shutdown and replacement. A browser reconnect
+// must not start an older executable while the selected service is checkpointing.
+char *blitz_service_restart(const downloader_config_t *cfg, const char *exe, downloader_error_t *e) {
+    char *dir = ipc_data_directory(cfg, e);
+    char *path = dir ? file_join(dir, "service-start.lock") : NULL;
+    file_lock_t *lock = NULL;
+    file_error_t f = {0};
+    if (!path || file_lock_open(path, &lock, &f)) {
+        free(path);
+        free(dir);
+        fail(e, "Another launcher is updating the service. Try again shortly.");
+        return NULL;
+    }
+    free(path);
+    downloader_config_t config = *cfg;
+    config.data_directory = dir;
+    ipc_handle_t h = ipc_connect(dir, NULL);
+    int rc = 0;
+    if (h != IPC_INVALID) {
+        ipc_close(h);
+        rc = blitz_service_stop(&config, e);
+    }
+    if (!rc)
+        rc = ipc_spawn_service(exe, &config, e);
+    char *connected = NULL;
+    uint64_t deadline = actions_monotonic_ms() + 10000;
+    while (!rc && actions_monotonic_ms() < deadline) {
+        h = ipc_connect(dir, NULL);
+        if (h != IPC_INVALID) {
+            ipc_close(h);
+            connected = blitz_service_connect(&config, NULL, 0, e);
+            break;
+        }
+        ipc_sleep(50);
+    }
+    if (!rc && !connected)
+        fail(e, "Replacement service unavailable. Check service.log, then retry Restart service.");
+    file_lock_close(lock);
+    free(dir);
+    return connected;
 }

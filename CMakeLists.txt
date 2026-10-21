@@ -21,8 +21,20 @@ if(WIN32)
 endif()
 # The terminal client and native host share one codec/transport implementation;
 # the service still delegates durable decisions to blitz_core.
-add_library(blitz_bridge STATIC bridge_json.c ipc.c service.c client.c vendor/cjson/cJSON.c)
+add_library(blitz_bridge STATIC bridge_json.c ipc.c service.c client.c browser.c vendor/cjson/cJSON.c)
 target_link_libraries(blitz_bridge PUBLIC blitz_core)
+set(BLITZ_CHROME_EXTENSION_ID "" CACHE STRING "Published Chrome Web Store extension ID")
+set(BLITZ_EDGE_EXTENSION_ID "" CACHE STRING "Published Microsoft Edge Add-ons extension ID")
+foreach(store CHROME EDGE)
+    if(NOT "${BLITZ_${store}_EXTENSION_ID}" STREQUAL "")
+        string(LENGTH "${BLITZ_${store}_EXTENSION_ID}" id_length)
+        if(NOT id_length EQUAL 32 OR NOT "${BLITZ_${store}_EXTENSION_ID}" MATCHES "^[a-p]+$")
+            message(FATAL_ERROR "BLITZ_${store}_EXTENSION_ID must be 32 letters a-p")
+        endif()
+    endif()
+endforeach()
+configure_file(browser_release.h.in browser_release.h @ONLY)
+target_include_directories(blitz_bridge PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(blitz_bridge PRIVATE CJSON_NESTING_LIMIT=64)
 if(WIN32)
     target_compile_definitions(blitz_bridge PRIVATE _WIN32_WINNT=0x0601)
@@ -60,17 +72,38 @@ add_executable(blitz_native_host native_host.c)
 set_target_properties(blitz_native_host PROPERTIES OUTPUT_NAME "blitz-native-host")
 target_link_libraries(blitz_native_host PRIVATE blitz_bridge)
 install(TARGETS blitz blitz_native_host RUNTIME DESTINATION bin)
+set(BLITZ_EXTENSION_FILES manifest.json background.js handoff.js popup.html popup.css popup.js setup.html)
+set(BLITZ_EXTENSION_SOURCES)
+foreach(asset IN LISTS BLITZ_EXTENSION_FILES)
+    list(APPEND BLITZ_EXTENSION_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/browser-extension/${asset}")
+endforeach()
+add_custom_command(TARGET blitz POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:blitz>/browser-extension"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BLITZ_EXTENSION_SOURCES} "$<TARGET_FILE_DIR:blitz>/browser-extension")
+set_property(TARGET blitz APPEND PROPERTY LINK_DEPENDS ${BLITZ_EXTENSION_SOURCES})
+add_custom_target(browser_extension_assets ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:blitz>/browser-extension"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BLITZ_EXTENSION_SOURCES} "$<TARGET_FILE_DIR:blitz>/browser-extension"
+    COMMENT "Copying bundled browser setup assets")
+install(FILES ${BLITZ_EXTENSION_SOURCES} DESTINATION share/blitz/browser-extension)
 
 # Ship browser runtime assets only; native executables and per-user host
 # registration are separate because an extension cannot install its own native host.
 add_custom_target(browser_extension_package
     COMMAND ${CMAKE_COMMAND} -E tar cf ${CMAKE_CURRENT_BINARY_DIR}/blitz-browser-extension.zip --format=zip
-        manifest.json background.js handoff.js popup.html popup.css popup.js setup.html
+        ${BLITZ_EXTENSION_FILES}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/browser-extension
     COMMENT "Packaging the loadable Blitz Chromium extension")
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(browser_setup_tests tests/browser_setup_test.c)
+    target_link_libraries(browser_setup_tests PRIVATE blitz_bridge)
+    add_test(NAME browser_setup COMMAND browser_setup_tests ${CMAKE_CURRENT_BINARY_DIR}/browser-setup-test-data $<TARGET_FILE:blitz>)
+    add_executable(client_service_tests tests/client_service_test.c)
+    target_link_libraries(client_service_tests PRIVATE blitz_bridge)
+    add_test(NAME service_compatibility COMMAND client_service_tests ${CMAKE_CURRENT_BINARY_DIR}/service-compatibility-test-data)
+    set_tests_properties(service_compatibility PROPERTIES TIMEOUT 45)
     find_program(BLITZ_NODE_EXECUTABLE NAMES node nodejs)
     if(BLITZ_NODE_EXECUTABLE)
         add_test(NAME browser_extension COMMAND ${BLITZ_NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/extension_test.mjs)
@@ -126,8 +159,8 @@ if(BUILD_TESTING)
             target_compile_definitions(blitz_tui_fixture PRIVATE BLITZ_CONSOLE_TESTING BLITZ_HAS_TUI)
             target_link_libraries(blitz_tui_fixture PRIVATE blitz_tui)
             add_test(NAME tui_terminal COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_pty_test.py $<TARGET_FILE:blitz_tui_fixture> $<TARGET_FILE:downloader_tests>)
-            set_tests_properties(tui_terminal PROPERTIES TIMEOUT 90)
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_pty_test.py $<TARGET_FILE:blitz_tui_fixture> $<TARGET_FILE:downloader_tests> $<TARGET_FILE:blitz>)
+            set_tests_properties(tui_terminal PROPERTIES TIMEOUT 120)
         endif()
 
         add_executable(blitz_console_tests main.c console.c tests/console_services.c)

@@ -11,4 +11,5 @@ char *blitz_service_connect(const downloader_config_t *config, const char *execu
 cJSON *blitz_rpc(const char *directory, cJSON *request, downloader_error_t *error);
 cJSON *blitz_request(const char *operation);
 int blitz_service_stop(const downloader_config_t *config, downloader_error_t *error);
+char *blitz_service_restart(const downloader_config_t *config, const char *executable, downloader_error_t *error);
 #endif

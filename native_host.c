@@ -112,7 +112,7 @@ static int run(int argc, char **argv) {
         const char *op = bj_string(request, "op");
         if (!configured)
             reply = failure(
-                "Native bridge is not configured for this extension. Run install.py with its extension ID.");
+                "Native bridge is not configured for this extension. Open Blitz's Browser integration and choose Add extension.");
         else if (!request || !op ||
                  (strcmp(op, "ping") && strcmp(op, "prepare") && strcmp(op, "commit") &&
                   strcmp(op, "abort") && strcmp(op, "lookup")))

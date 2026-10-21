@@ -18,6 +18,7 @@ import sys
 import tempfile
 import termios
 import time
+import threading
 
 import pyte
 sys.dont_write_bytecode = True
@@ -472,6 +473,58 @@ def test_pause_toggle(executable, root, state, base):
         terminal.close()
 
 
+def test_service_ui(executable, root, state, base):
+    pause_root = root / "pause"
+    try:
+        test_pause_toggle(executable, pause_root, state, base)
+    finally:
+        subprocess.run([executable, "--stop-service", "--data-dir", str(pause_root / "data")], capture_output=True, timeout=90)
+    restart_root = root / "restart"
+    terminal = Terminal(executable, restart_root)
+    try:
+        terminal.send("b")
+        terminal.wait("BROWSER INTEGRATION")
+        terminal.wait("Load unpacked")
+        terminal.snapshot("browser-setup")
+        terminal.resize(80, 24)
+        terminal.wait("Load unpacked")
+        terminal.snapshot("browser-setup-compact")
+        terminal.resize(120, 40)
+        terminal.send(b"\x1b")
+        terminal.send("n" + base + "/gated/restart.zip\r")
+        terminal.wait("Download added")
+        terminal.send(" ")
+        terminal.wait("Paused")
+        terminal.send(" ")
+        terminal.wait("Download resumed")
+        deadline = time.monotonic() + 6
+        while state.held["/gated/restart.zip"] != 10 and time.monotonic() < deadline:
+            terminal.pump()
+        assert state.held["/gated/restart.zip"] == 10
+        terminal.send("," + "\t" * 6 + "\r")
+        terminal.wait("RESTART BACKGROUND SERVICE")
+        terminal.send("\r")  # Keep connected is the default.
+        terminal.wait("Downloading")
+        assert state.held["/gated/restart.zip"] == 10
+        terminal.send("," + "\t" * 6 + "\r")
+        terminal.wait("RESTART BACKGROUND SERVICE")
+        terminal.snapshot("service-restart")
+        release = threading.Timer(.5, state.gate("/gated/restart.zip").set)
+        release.start()
+        terminal.send("\t\r")
+        terminal.wait("Service updated", timeout=15)
+        release.join()
+        terminal.wait("Paused")
+        terminal.send(" ")
+        terminal.wait("1 files", timeout=12)
+        terminal.send("q")
+        terminal.finish()
+    finally:
+        state.release_all()
+        terminal.close()
+        subprocess.run([executable, "--stop-service", "--data-dir", str(restart_root / "data")], capture_output=True, timeout=90)
+
+
 def main():
     executable = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix="blitz-tui-") as temporary:
@@ -486,6 +539,9 @@ def main():
         if len(sys.argv) > 2:
             with fixture() as (state, base):
                 test_recovery_ui(executable, os.path.abspath(sys.argv[2]), Path(temporary) / "recovery", state, base)
+        if len(sys.argv) > 3:
+            with fixture() as (state, base):
+                test_service_ui(os.path.abspath(sys.argv[3]), Path(temporary) / "service", state, base)
     print("Notcurses PTY layout, Unicode input, resize, mouse, settings and power cancellation passed.")
 
 

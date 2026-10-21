@@ -8,15 +8,34 @@
 struct blitz_client {
     downloader_t *local;
     char *directory;
+    char *local_directory;
+    char *override;
+    int supports_pause;
     uint64_t cursor;
 };
 static int standalone;
 void client_set_standalone(int value) { standalone = value; }
 int client_is_remote(const blitz_client_t *c) { return c && c->directory; }
+int client_supports_pause(const blitz_client_t *c) { return c && (c->local || c->supports_pause); }
+const char *client_data_directory(const blitz_client_t *c) { return c->directory ? c->directory : c->local_directory; }
 static int fail(downloader_error_t *e, const char *s) {
     if (e)
         snprintf(e->message, sizeof(e->message), "%s", s);
     return -1;
+}
+static int greeting(blitz_client_t *c, downloader_error_t *e) {
+    cJSON *j = blitz_request("hello"), *r = blitz_rpc(c->directory, j, e);
+    cJSON_Delete(j);
+    if (!r)
+        return -1;
+    int rc = bj_read_u64(r, "notice_cursor", &c->cursor);
+    c->supports_pause = 0;
+    const cJSON *operation;
+    cJSON_ArrayForEach(operation, cJSON_GetObjectItemCaseSensitive(r, "operations"))
+        if (cJSON_IsString(operation) && !strcmp(operation->valuestring, "toggle_pause"))
+            c->supports_pause = 1;
+    cJSON_Delete(r);
+    return rc ? fail(e, "Invalid service greeting.") : 0;
 }
 int client_open_with_services(const downloader_config_t *cfg, const downloader_services_t *services,
                               blitz_client_t **out, downloader_error_t *e) {
@@ -24,6 +43,12 @@ int client_open_with_services(const downloader_config_t *cfg, const downloader_s
     if (!c)
         return fail(e, "Unable to allocate client.");
     if (downloader_open_with_services(cfg, services, &c->local, e)) {
+        free(c);
+        return -1;
+    }
+    c->local_directory = ipc_data_directory(cfg, e);
+    if (!c->local_directory) {
+        downloader_close(c->local, NULL);
         free(c);
         return -1;
     }
@@ -46,15 +71,15 @@ int client_open(const downloader_config_t *cfg, blitz_client_t **out, downloader
         free(c);
         return -1;
     }
-    cJSON *j = blitz_request("hello"), *r = blitz_rpc(c->directory, j, e);
-    cJSON_Delete(j);
-    if (!r || bj_read_u64(r, "notice_cursor", &c->cursor)) {
-        cJSON_Delete(r);
+    settings_t settings = {0};
+    if (greeting(c, e) || client_get_settings(c, &settings, &c->override, e)) {
+        settings_clear(&settings);
+        free(c->override);
         free(c->directory);
         free(c);
-        return fail(e, "Invalid service greeting.");
+        return -1;
     }
-    cJSON_Delete(r);
+    settings_clear(&settings);
     *out = c;
     return 0;
 }
@@ -65,8 +90,29 @@ int client_close(blitz_client_t *c, downloader_error_t *e) {
         return 0;
     int rc = c->local ? downloader_close(c->local, e) : 0;
     free(c->directory);
+    free(c->local_directory);
+    free(c->override);
     free(c);
     return rc;
+}
+int client_restart_service(blitz_client_t *c, downloader_error_t *e) {
+    if (!client_is_remote(c))
+        return fail(e, "Standalone mode has no background service to restart.");
+    char *exe = ipc_executable();
+    if (!exe)
+        return fail(e, "Unable to locate the current Blitz executable.");
+    downloader_config_t cfg = {0};
+    cfg.data_directory = c->directory;
+    cfg.downloads_directory = c->override && *c->override ? c->override : NULL;
+    char *dir = blitz_service_restart(&cfg, exe, e);
+    free(exe);
+    if (!dir)
+        return -1;
+    free(c->directory);
+    c->directory = dir;
+    if (greeting(c, e))
+        return -1;
+    return c->supports_pause ? 0 : fail(e, "Replacement service still lacks pause support. Check the executable path.");
 }
 static cJSON *call(blitz_client_t *c, cJSON *j, downloader_error_t *e) {
     cJSON *r = blitz_rpc(c->directory, j, e);
@@ -154,6 +200,8 @@ int client_toggle_pause(blitz_client_t *c, uint64_t id, int *paused, downloader_
         return fail(e, "A pause output is required.");
     if (c->local)
         return downloader_toggle_pause(c->local, id, paused, e);
+    if (!c->supports_pause)
+        return fail(e, "This background service needs updating. Choose Restart service to enable Space pause / resume.");
     cJSON *j = blitz_request("toggle_pause");
     bj_u64(j, "job_id", id);
     cJSON *r = call(c, j, e);

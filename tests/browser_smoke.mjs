@@ -2,6 +2,7 @@
 // BLITZ_PLAYWRIGHT_MODULE may identify playwright/index.mjs; BLITZ_CHROMIUM_EXECUTABLE
 // may identify an installed Chromium/Chrome for Testing binary.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -16,6 +17,7 @@ const root = await mkdtemp(path.join(tmpdir(), 'blitz-chromium-'));
 console.log(`Isolated profile root: ${root}`);
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const blitz = path.resolve(process.argv[2] || 'build/blitz'), host = path.resolve(process.argv[3] || 'build/blitz-native-host');
+const extensionDirectory = path.resolve(process.argv[4] || path.join(path.dirname(blitz), 'browser-extension'));
 const home = path.join(root, 'home'), profile = path.join(root, 'profile'), data = path.join(root, 'data'), downloads = path.join(root, 'downloads');
 // A deterministic body permits byte-for-byte verification after the extension
 // cancels Chromium's copy and Blitz fetches its own transfer.
@@ -40,10 +42,13 @@ try {
   context = await chromium.launchPersistentContext(profile, {headless:true,
     executablePath:process.env.BLITZ_CHROMIUM_EXECUTABLE,
     env:{...process.env,HOME:home,XDG_DATA_HOME:path.join(home,'.local/share'),XDG_CONFIG_HOME:path.join(home,'.config')},
-    args:[`--disable-extensions-except=${path.join(source,'browser-extension')}`,`--load-extension=${path.join(source,'browser-extension')}`]});
+    args:[`--disable-extensions-except=${extensionDirectory}`,`--load-extension=${extensionDirectory}`]});
   console.log("Chromium launched in isolated profile.");
   const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', {timeout:30000});
   const id = new URL(worker.url()).host, origin = `chrome-extension://${id}/`;
+  const extensionManifest = JSON.parse(await readFile(path.join(extensionDirectory, 'manifest.json'), 'utf8'));
+  const expectedId = createHash('sha256').update(Buffer.from(extensionManifest.key, 'base64')).digest('hex').slice(0, 32).replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+  assert.equal(id, expectedId, 'Bundled extension must keep the ID derived from its public key');
   const defaultData = process.platform === 'darwin' ? path.join(home,'Library/Application Support/Blitz') : path.join(home,'.local/share/blitz');
   const config = {version:1,blitz_executable:blitz,data_directory:data,downloads_directory:downloads,allowed_origins:[origin]};
   await mkdir(defaultData,{recursive:true});await writeFile(path.join(defaultData,'browser-bridge.json'),JSON.stringify(config));
