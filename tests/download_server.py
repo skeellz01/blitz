@@ -26,6 +26,8 @@ for index in range(10):
     position += SIZE // 10 + (index < SIZE % 10)
 
 
+# Gates and counters expose specific request/checkpoint boundaries to the C
+# tests, allowing pause, source changes, and process death to be staged reproducibly.
 class State:
     def __init__(self):
         self.lock = threading.Lock()
@@ -190,6 +192,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route == "/ignore/close.bin" and not probe:
             # The test schedules release only after observing the full request.
             state.gate(route).wait(40)
+        # Metadata probes must finish even for a gated route. Hold only transfer
+        # requests so tests can prepare jobs before deciding when body bytes arrive.
         if not probe and ranged and (route.startswith("/gated/") or
                 (route.startswith(("/pause/", "/crash/")) and start not in STARTS)):
             gate = state.gate(route)
@@ -282,7 +286,7 @@ def test_crash(executable, root, environment):
 def test_console(executable, root, environment):
     with fixture() as (state, base):
         data, downloads = root / "data", root / "Downloads-文件"
-        arguments = [executable, "--data-dir", str(data), "--downloads-dir", str(downloads)]
+        arguments = [executable, "--standalone", "--data-dir", str(data), "--downloads-dir", str(downloads)]
         process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env=environment)
         output = bytearray()
@@ -332,7 +336,7 @@ def test_console_actions(executable, root, environment):
     """The separate console binary always injects fake OS calls and a file clock."""
     with fixture() as (state, base):
         data, downloads = root / "data", root / "Downloads-文件"
-        arguments = [executable, "--data-dir", str(data), "--downloads-dir", str(downloads)]
+        arguments = [executable, "--standalone", "--data-dir", str(data), "--downloads-dir", str(downloads)]
         process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env=environment)
         output = bytearray()
@@ -460,7 +464,7 @@ def main():
     environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
     with tempfile.TemporaryDirectory(prefix="blitz-downloader-") as temporary:
         root = Path(temporary)
-        for mode in ("clear-queue", "range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
+        for mode in ("toggle-pause", "clear-queue", "range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
                      "action-directories", "power-success", "power-cancel", "action-failure", "action-storage", "settings-failure", "pending-power-cancel", "power-pause"):
             with fixture() as (_, base):
                 subprocess.run([executable, mode, base, str(root / mode)],

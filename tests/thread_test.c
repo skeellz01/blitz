@@ -47,6 +47,8 @@ static size_t live_allocations;
 
 // Failure counters are changed only when submitter tasks are no longer running.
 // The lock also protects allocation bookkeeping shared by workers and submitters.
+// Count down individual allocations/worker starts to exercise partial startup
+// cleanup deterministically rather than relying on real resource exhaustion.
 static int should_fail(int *remaining) {
     if (*remaining < 0) {
         return 0;
@@ -131,6 +133,8 @@ static void gate_signal(gate_t *gate) {
 #endif
 }
 
+// Wait for workers to reach the controlled boundary before asserting or
+// releasing them; arbitrary sleeps cannot establish that an operation is in flight.
 static void gate_wait_for_arrivals(gate_t *gate, size_t count) {
     test_lock(&gate->lock);
     while (gate->arrived < count) {

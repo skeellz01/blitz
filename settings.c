@@ -1,3 +1,5 @@
+// Persistent preferences are separate from per-run power-action authorization.
+// Saving a shutdown/restart preference never grants permission to execute it.
 #include "settings.h"
 #include "file.h"
 
@@ -124,6 +126,8 @@ static char* unquote(const char *text) {
     return result;
 }
 
+// Parse into a separate candidate and require each supported key exactly once.
+// Corruption is reported without replacing the file or the caller's current settings.
 int settings_load(const char *path, settings_t *settings, settings_error_t *error) {
     if (path == NULL || settings == NULL) return fail(error, "A settings path and output are required.");
     file_error_t detail = {0};

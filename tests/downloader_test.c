@@ -521,6 +521,8 @@ static uint64_t fake_clock(void *argument) {
     return now;
 }
 
+// Record attempted actions without opening files or issuing power requests.
+// Tests can hold this callback at the issue boundary to race cancellation safely.
 static int fake_executor(void *argument, action_t action_kind, const char *path, actions_error_t *error) {
     fake_actions_t *fake = argument;
     if (action_kind == ACTION_OPEN_FILE) {
@@ -569,6 +571,8 @@ static size_t action_count(fake_actions_t *fake) {
     return count;
 }
 
+// Advance the injected monotonic clock instead of waiting a real minute for
+// completion countdowns; synchronization still lets the scheduler observe the change.
 static void advance_clock(fake_actions_t *fake, uint64_t elapsed) {
     thread_sync_lock(fake->sync);
     fake->now += elapsed;
@@ -1275,10 +1279,97 @@ static void test_digests(const char *base, const char *root) {
     free(directory); clear_fake(&fake);
 }
 
+static downloader_snapshot_t wait_job(downloader_t *context, uint64_t id, db_status_t status) {
+    for (unsigned attempt = 0; attempt < 2000; attempt++) {
+        downloader_snapshot_t state = history(context);
+        CHECK(!*state.error);
+        for (size_t i = 0; i < state.count; i++)
+            if (state.records[i].id == id && state.records[i].status == status) return state;
+        downloader_snapshot_clear(&state);
+        pause_briefly();
+    }
+    CHECK(0 && "Timed out waiting for selected download");
+    return (downloader_snapshot_t){0};
+}
+
+static void test_toggle_pause(const char *base, const char *root) {
+    fake_actions_t fake; init_fake(&fake, root);
+    char *directory = file_join(root, "Downloads");
+    downloader_t *context = open_fake(root, directory, &fake);
+    preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
+    uint64_t older = enqueue(context, base, "/normal/older.bin");
+    uint64_t chosen = enqueue(context, base, "/gated/chosen.bin");
+    int paused = 0;
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
+    CHECK(downloader_toggle_pause(context, chosen, &paused, NULL) == 0 && paused);
+    downloader_snapshot_t state = history(context);
+    CHECK(state.records[1].status == DB_PAUSED && !state.active && !state.queue_running);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_toggle_pause(context, chosen, &paused, NULL) == 0 && !paused);
+    wait_held(base, 10);
+    CHECK(downloader_toggle_pause(context, chosen, &paused, NULL) == 0 && paused);
+    state = history(context);
+    CHECK(state.active == 1 && state.progress_count == 1 && state.progress[0].pause_requested);
+    CHECK(state.records[0].status == DB_QUEUED && !state.queue_running);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/release/gated/chosen.bin");
+    state = wait_job(context, chosen, DB_PAUSED);
+    CHECK(state.records[1].completed_bytes > 0 && state.records[1].completed_bytes < DATA_SIZE);
+    CHECK(!state.active && state.records[0].status == DB_QUEUED);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_close(context, NULL) == 0);
+    context = open_fake(root, directory, &fake);
+    state = history(context);
+    CHECK(state.records[1].status == DB_PAUSED && !state.active);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_toggle_pause(context, chosen, &paused, NULL) == 0 && !paused);
+    state = wait_job(context, chosen, DB_COMPLETED);
+    check_output(&state.records[1], 1, DATA_SIZE);
+    CHECK(state.records[0].status == DB_QUEUED && !state.queue_running);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_toggle_pause(context, chosen, &paused, NULL) == -1);
+    CHECK(downloader_toggle_pause(context, UINT64_MAX, &paused, NULL) == -1);
+    CHECK(downloader_toggle_pause(context, older, &paused, NULL) == 0 && paused);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    state = wait_terminal(context, 2); downloader_snapshot_clear(&state);
+
+    // Queue permission must not undo a per-job pause on the next scheduler tick.
+    uint64_t running = enqueue(context, base, "/gated/running.bin");
+    wait_held(base, 10);
+    CHECK(downloader_toggle_pause(context, running, &paused, NULL) == 0 && paused);
+    action(base, "/control/release/gated/running.bin");
+    state = wait_job(context, running, DB_PAUSED); downloader_snapshot_clear(&state);
+    for (unsigned i = 0; i < 20; i++) {
+        pause_briefly(); state = history(context);
+        CHECK(state.queue_running && !state.active && state.records[2].status == DB_PAUSED);
+        downloader_snapshot_clear(&state);
+    }
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    state = wait_terminal(context, 3); downloader_snapshot_clear(&state);
+
+    // Resume while the first pause is draining must survive worker teardown.
+    uint64_t rapid = enqueue(context, base, "/gated/rapid.bin");
+    wait_held(base, 10);
+    CHECK(downloader_toggle_pause(context, rapid, &paused, NULL) == 0 && paused);
+    CHECK(downloader_toggle_pause(context, rapid, &paused, NULL) == 0 && !paused);
+    state = history(context);
+    CHECK(state.progress_count == 1 && !state.progress[0].pause_requested);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/release/gated/rapid.bin");
+    state = wait_terminal(context, 4);
+    check_output(&state.records[3], 1, DATA_SIZE);
+    CHECK(state.records[3].generation == 1 && action_count(&fake) == 0);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_close(context, NULL) == 0);
+    free(directory); clear_fake(&fake);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     const char *mode = argv[1], *base = argv[2], *root = argv[3];
-    if (strcmp(mode, "prepare-recovery") == 0) create_paused(base, root, "/pause/ui-source.bin");
+    if (strcmp(mode, "toggle-pause") == 0) test_toggle_pause(base, root);
+    else if (strcmp(mode, "prepare-recovery") == 0) create_paused(base, root, "/pause/ui-source.bin");
     else if (strcmp(mode, "range-unavailable") == 0) test_range_unavailable(base, root);
     else if (strcmp(mode, "restart-filename") == 0) test_restart_filename(base, root);
     else if (strcmp(mode, "recovery") == 0) test_recovery(base, root, 1);

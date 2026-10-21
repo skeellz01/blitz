@@ -11,12 +11,24 @@ find_package(Threads REQUIRED)
 find_package(CURL 7.85 REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 
+# Keep scheduler/storage/network code independent of terminal and browser entry
+# points so core tests can inject fake OS actions without launching a service.
 add_library(blitz_core STATIC downloader.c db.c file.c net.c thread.c settings.c actions.c hash.c)
 target_include_directories(blitz_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(blitz_core PUBLIC Threads::Threads CURL::libcurl OpenSSL::Crypto)
 if(WIN32)
     target_link_libraries(blitz_core PUBLIC shell32 ole32 uuid user32 advapi32)
 endif()
+# The terminal client and native host share one codec/transport implementation;
+# the service still delegates durable decisions to blitz_core.
+add_library(blitz_bridge STATIC bridge_json.c ipc.c service.c client.c vendor/cjson/cJSON.c)
+target_link_libraries(blitz_bridge PUBLIC blitz_core)
+target_compile_definitions(blitz_bridge PRIVATE CJSON_NESTING_LIMIT=64)
+if(WIN32)
+    target_compile_definitions(blitz_bridge PRIVATE _WIN32_WINNT=0x0601)
+endif()
+# Console and native-host builds remain usable without Notcurses. ON makes a
+# missing dashboard dependency explicit rather than silently changing the interface.
 set(BLITZ_TUI "AUTO" CACHE STRING "Notcurses dashboard: AUTO, ON, or OFF")
 set_property(CACHE BLITZ_TUI PROPERTY STRINGS AUTO ON OFF)
 if(NOT BLITZ_TUI MATCHES "^(AUTO|ON|OFF)$")
@@ -29,7 +41,7 @@ if(NOT BLITZ_TUI STREQUAL "OFF")
     endif()
     if(NOTCURSES_FOUND)
         add_library(blitz_tui STATIC tui.c tui_model.c)
-        target_link_libraries(blitz_tui PUBLIC blitz_core PRIVATE PkgConfig::NOTCURSES)
+        target_link_libraries(blitz_tui PUBLIC blitz_bridge PRIVATE PkgConfig::NOTCURSES)
     elseif(BLITZ_TUI STREQUAL "ON")
         message(FATAL_ERROR "Notcurses 3 core is required. Install notcurses and pkg-config, or use -DBLITZ_TUI=OFF.")
     else()
@@ -37,21 +49,39 @@ if(NOT BLITZ_TUI STREQUAL "OFF")
     endif()
 endif()
 add_executable(blitz main.c console.c)
-target_link_libraries(blitz PRIVATE blitz_core)
+target_link_libraries(blitz PRIVATE blitz_bridge)
 if(TARGET blitz_tui)
     target_compile_definitions(blitz PRIVATE BLITZ_HAS_TUI)
     target_link_libraries(blitz PRIVATE blitz_tui)
 endif()
 
+# A separate executable keeps interactive output out of Chromium's framed stdout.
+add_executable(blitz_native_host native_host.c)
+set_target_properties(blitz_native_host PROPERTIES OUTPUT_NAME "blitz-native-host")
+target_link_libraries(blitz_native_host PRIVATE blitz_bridge)
+install(TARGETS blitz blitz_native_host RUNTIME DESTINATION bin)
+
+# Ship browser runtime assets only; native executables and per-user host
+# registration are separate because an extension cannot install its own native host.
+add_custom_target(browser_extension_package
+    COMMAND ${CMAKE_COMMAND} -E tar cf ${CMAKE_CURRENT_BINARY_DIR}/blitz-browser-extension.zip --format=zip
+        manifest.json background.js handoff.js popup.html popup.css popup.js setup.html
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/browser-extension
+    COMMENT "Packaging the loadable Blitz Chromium extension")
+
 include(CTest)
 if(BUILD_TESTING)
+    find_program(BLITZ_NODE_EXECUTABLE NAMES node nodejs)
+    if(BLITZ_NODE_EXECUTABLE)
+        add_test(NAME browser_extension COMMAND ${BLITZ_NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/extension_test.mjs)
+    endif()
     add_executable(hash_tests tests/hash_test.c)
     target_link_libraries(hash_tests PRIVATE blitz_core)
     add_test(NAME hash_integrity COMMAND hash_tests ${CMAKE_CURRENT_BINARY_DIR}/hash-test-data)
     set_tests_properties(hash_integrity PROPERTIES TIMEOUT 30)
     if(TARGET blitz_tui)
         add_executable(tui_render_tests tests/tui_render_test.c tui_model.c)
-        target_link_libraries(tui_render_tests PRIVATE blitz_core PkgConfig::NOTCURSES)
+        target_link_libraries(tui_render_tests PRIVATE blitz_bridge PkgConfig::NOTCURSES)
         add_test(NAME tui_render COMMAND tui_render_tests)
     endif()
     add_executable(tui_model_tests tests/tui_model_test.c tui_model.c)
@@ -77,6 +107,12 @@ if(BUILD_TESTING)
     option(BLITZ_NETWORK_TESTS "Build the local-server network tests" ON)
     if(BLITZ_NETWORK_TESTS)
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME browser_installer COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/installer_test.py)
+        add_executable(browser_core_tests tests/browser_core_test.c)
+        target_link_libraries(browser_core_tests PRIVATE blitz_core)
+        add_test(NAME browser_integration COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/browser_integration.py $<TARGET_FILE:blitz> $<TARGET_FILE:blitz_native_host> $<TARGET_FILE:browser_core_tests>)
+        set_tests_properties(browser_integration PROPERTIES TIMEOUT 150)
         add_executable(net_tests tests/net_test.c)
         target_link_libraries(net_tests PRIVATE blitz_core)
         add_test(NAME network_helper
@@ -96,7 +132,7 @@ if(BUILD_TESTING)
 
         add_executable(blitz_console_tests main.c console.c tests/console_services.c)
         target_compile_definitions(blitz_console_tests PRIVATE BLITZ_CONSOLE_TESTING)
-        target_link_libraries(blitz_console_tests PRIVATE blitz_core)
+        target_link_libraries(blitz_console_tests PRIVATE blitz_bridge)
         add_executable(downloader_tests tests/downloader_test.c)
         target_link_libraries(downloader_tests PRIVATE blitz_core)
         add_test(NAME persistent_downloader

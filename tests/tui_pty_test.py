@@ -24,11 +24,36 @@ sys.dont_write_bytecode = True
 from download_server import fixture
 
 
+# Record intermediate visible cursor positions as well as the final screen.
+# A repaint can look correct after settling while visibly sweeping a text field.
+class CursorScreen(pyte.Screen):
+    def __init__(self, cols, rows):
+        self.visible_positions = set()
+        super().__init__(cols, rows)
+
+    def cursor_position(self, *args, **kwargs):
+        super().cursor_position(*args, **kwargs)
+        if not self.cursor.hidden:
+            self.visible_positions.add((self.cursor.y, self.cursor.x))
+
+    def cursor_to_column(self, *args, **kwargs):
+        super().cursor_to_column(*args, **kwargs)
+        if not self.cursor.hidden:
+            self.visible_positions.add((self.cursor.y, self.cursor.x))
+
+    def set_mode(self, *args, **kwargs):
+        super().set_mode(*args, **kwargs)
+        if not self.cursor.hidden:
+            self.visible_positions.add((self.cursor.y, self.cursor.x))
+
+
+# A real PTY exercises terminal modes and Notcurses output, while injected
+# services keep completion-action tests isolated from actual desktop/power operations.
 class Terminal:
     def __init__(self, executable, root, cols=120, rows=40, mode="--tui", term="xterm-256color", expected="B L I T Z"):
         self.master, slave = pty.openpty()
         self.cols, self.rows = cols, rows
-        self.screen = pyte.Screen(cols, rows)
+        self.screen = CursorScreen(cols, rows)
         self.stream = pyte.Stream(self.screen)
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.raw = b""
@@ -172,7 +197,7 @@ def test_ui(executable, root, state, base):
         terminal.wait("Download added")
         assert "INSPECTOR" not in terminal.display
         terminal.snapshot("compact-queued")
-        assert "QUEUE STOPPED" in terminal.display
+        assert "MANUAL STOPPED" in terminal.display
         terminal.click(9, 9)  # Active filter.
         terminal.wait("No downloads in this view.")
         terminal.send(b"\x1b[Z")  # Shift-Tab -> All.
@@ -180,9 +205,9 @@ def test_ui(executable, root, state, base):
         terminal.send("\r")
         terminal.wait("DOWNLOAD DETAILS")
         terminal.send(b"\x1b[B\x1b[B\x1b[A\x1b")
-        terminal.wait("QUEUE STOPPED")
+        terminal.wait("MANUAL STOPPED")
         # All user text must remain inside the field; validation preserves it.
-        terminal.send("nnot-a-url\r")
+        terminal.send("nnot a url\r")
         terminal.wait("Enter one HTTP or HTTPS URL")
         terminal.snapshot("url-validation")
         terminal.send(b"\x1b")
@@ -205,7 +230,7 @@ def test_ui(executable, root, state, base):
         terminal.wait("Settings saved")
         terminal.send("n" + base + "/gated/dashboard.zip")
         terminal.click((120 - 86) // 2 + 26, (40 - 15) // 2 + 11)  # Add & Start.
-        terminal.wait("QUEUE RUNNING")
+        terminal.wait("MANUAL RUNNING")
         terminal.snapshot("wide-active")
         terminal.send("a")
         terminal.wait("Enable Shut down")
@@ -370,14 +395,94 @@ def test_recovery_ui(executable, helper, root, state, base):
         terminal.close()
 
 
+def test_settings_cursor(executable, root):
+    terminal = Terminal(executable, root)
+    try:
+        terminal.send(",")
+        terminal.wait("SAVED DOWNLOAD DIRECTORY")
+
+        def stable_cursor():
+            terminal.pump(.2)
+            terminal.screen.visible_positions.clear()
+            terminal.pump(.3)
+            # Rasterization may briefly hide the cursor. Every visible position
+            # across complete frames must still be the same editing location.
+            positions = terminal.screen.visible_positions
+            assert len(positions) == 1, sorted(positions)
+            return next(iter(positions))
+
+        end = stable_cursor()
+        terminal.send(b"\x1b[D\x1b[D")
+        middle = stable_cursor()
+        assert middle == (end[0], end[1] - 2)
+        terminal.send("x")
+        assert stable_cursor() == (middle[0], middle[1] + 1)
+        terminal.send(b"\t")
+        terminal.pump(.2)
+        assert terminal.screen.cursor.hidden
+        terminal.send(b"\x1b[Z")
+        stable_cursor()
+        terminal.resize(80, 24)
+        stable_cursor()
+        terminal.send(b"\x1b")
+        terminal.send("q")
+        terminal.finish()
+    finally:
+        terminal.close()
+
+
+def test_pause_toggle(executable, root, state, base):
+    terminal = Terminal(executable, root)
+    try:
+        terminal.send("n" + base + "/normal/waiting.zip\r")
+        terminal.wait("Download added")
+        terminal.send("n" + base + "/gated/selected.zip\r")
+        terminal.wait("Download added")
+        terminal.send(" ")
+        terminal.wait("Paused")
+        terminal.wait("MANUAL STOPPED")
+        assert state.counts["/normal/waiting.zip"] == 0
+        terminal.send(" ")
+        terminal.wait("Download resumed")
+        deadline = time.monotonic() + 6
+        while state.held["/gated/selected.zip"] != 10 and time.monotonic() < deadline:
+            terminal.pump()
+        assert state.held["/gated/selected.zip"] == 10
+        terminal.send(" ")
+        terminal.wait("Pausing")
+        terminal.send(" ")
+        terminal.wait("Download resumed")
+        state.gate("/gated/selected.zip").set()
+        terminal.wait("1 files", timeout=12)
+        assert state.counts["/normal/waiting.zip"] == 0
+        terminal.send("\r")
+        terminal.wait("DOWNLOAD DETAILS")
+        terminal.send("\r")
+        terminal.pump()
+        assert "DOWNLOAD DETAILS" not in terminal.display
+        terminal.send("\r")
+        terminal.wait("DOWNLOAD DETAILS")
+        terminal.send(b"\x1b")
+        terminal.pump()
+        assert "DOWNLOAD DETAILS" not in terminal.display
+        terminal.send("q")
+        terminal.finish()
+    finally:
+        state.release_all()
+        terminal.close()
+
+
 def main():
     executable = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix="blitz-tui-") as temporary:
         test_launch_modes(executable, Path(temporary) / "launch")
+        test_settings_cursor(executable, Path(temporary) / "settings-cursor")
         with fixture() as (state, base):
             test_ui(executable, Path(temporary), state, base)
         with fixture() as (state, base):
             test_clear_completed(executable, Path(temporary) / "clear-completed", state, base)
+        with fixture() as (state, base):
+            test_pause_toggle(executable, Path(temporary) / "pause-toggle", state, base)
         if len(sys.argv) > 2:
             with fixture() as (state, base):
                 test_recovery_ui(executable, os.path.abspath(sys.argv[2]), Path(temporary) / "recovery", state, base)

@@ -1,3 +1,5 @@
+// This module reports whether the OS launcher accepted an action. Queue policy,
+// countdowns, and the final cancellation boundary belong to the downloader scheduler.
 #ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -36,6 +38,8 @@ static int fail(actions_error_t *error, const char *message) {
     return -1;
 }
 
+// Use elapsed time for deadlines; changing the system date must not advance
+// or extend a completion-action countdown.
 uint64_t actions_monotonic_ms(void) {
 #ifdef _WIN32
     return GetTickCount64();
@@ -167,6 +171,8 @@ actions_request_t* actions_start(action_t action, const char *path,
     return request;
 }
 
+// Poll launcher acceptance without blocking the scheduler. Success here does
+// not mean that an opened application exited or a power transition has finished.
 int actions_poll(actions_request_t *request, actions_error_t *error) {
     if (request == NULL) return fail(error, "An action request is required.");
 #ifndef _WIN32

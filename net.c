@@ -1,3 +1,5 @@
+// All transfer modes share the same response validator. Headers must establish
+// that the body belongs to the requested resource before it can reach an output file.
 //
 // Created by Usman Yusuf on 20/10/2026.
 //
@@ -36,6 +38,7 @@ typedef struct {
 
 typedef struct {
     request_kind_t kind;
+    long timeout_ms;
     FILE *output;
     int64_t start;
     int64_t end;
@@ -156,6 +159,8 @@ static int read_content_range(response_t *response, const char *value,
 // Repr-Digest is a structured dictionary of byte sequences. We support SHA-256
 // and skip other algorithms, but never reinterpret Content-Digest on a range
 // response as the digest of the complete file.
+// Repr-Digest describes the complete representation, unlike Content-Digest on
+// an individual range. Only the former can validate an assembled whole file.
 static int read_repr_digest(response_t *response, const char *value, const char *end) {
     int entries = 0;
     while (value < end) {
@@ -197,6 +202,8 @@ static int read_repr_digest(response_t *response, const char *value, const char 
     return entries ? 0 : -1;
 }
 
+// This is the acceptance gate between metadata parsing and body writes.
+// Guarded range failures must leave the caller's checkpoint output untouched.
 static int finish_headers(request_t *request) {
     response_t *response = &request->response;
     response->headers_done = 1;
@@ -486,10 +493,13 @@ static int perform_request(const char *url, request_t *request, net_error_t *err
     SET_OPTION(CURLOPT_MAXREDIRS, 5L);
     SET_OPTION(CURLOPT_NOSIGNAL, 1L);
     SET_OPTION(CURLOPT_CONNECTTIMEOUT, 30L);
+    if (request->timeout_ms > 0) SET_OPTION(CURLOPT_TIMEOUT_MS, request->timeout_ms);
     SET_OPTION(CURLOPT_LOW_SPEED_LIMIT, 1L);
     SET_OPTION(CURLOPT_LOW_SPEED_TIME, 60L);
     SET_OPTION(CURLOPT_SSL_VERIFYPEER, 1L);
     SET_OPTION(CURLOPT_SSL_VERIFYHOST, 2L);
+    // Byte offsets and server digests refer to the stored representation. Avoid
+    // transparent decoding, which would make received offsets describe different bytes.
     SET_OPTION(CURLOPT_ACCEPT_ENCODING, "identity");
     SET_OPTION(CURLOPT_HTTP_CONTENT_DECODING, 0L);
     // Proxy CONNECT headers describe the tunnel, not the downloaded resource.
@@ -544,6 +554,8 @@ complete:
 #undef SET_OPTION
     curl_easy_cleanup(handle);
     curl_slist_free_all(headers);
+    // A deliberate metadata-only abort uses curl's write-error path. Do not
+    // mistake any other callback failure for a successful probe.
     if (request->probe_stopped && result == CURLE_WRITE_ERROR &&
         request->failure[0] == '\0') {
         if (error != NULL) {
@@ -576,11 +588,16 @@ complete:
 }
 
 int net_get_file_info(const char *url, net_file_info_t *info, net_error_t *error) {
+    return net_get_file_info_timeout(url, info, 0, error);
+}
+
+int net_get_file_info_timeout(const char *url, net_file_info_t *info, long timeout_ms, net_error_t *error) {
     if (info == NULL) {
         return report_error(error, 0, "A metadata output pointer is required.");
     }
     request_t request = {0};
     request.kind = NET_PROBE;
+    request.timeout_ms = timeout_ms;
     if (perform_request(url, &request, error) != 0) {
         free(request.response.etag);
         return -1;

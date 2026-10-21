@@ -1,3 +1,5 @@
+// Keep filtering, telemetry calculations, and display sanitizing independent
+// of Notcurses so their behavior can be checked without a terminal.
 #include "tui_model.h"
 #include <limits.h>
 #include <string.h>
@@ -10,6 +12,8 @@ int tui_matches(db_status_t status, tui_filter_t filter) {
         (filter == TUI_ATTENTION && (status == DB_NEEDS_ATTENTION || status == DB_CANCELED));
 }
 
+// Selection follows stable job IDs, not row numbers. Filtering and FIFO
+// reordering may move a row while its job remains the selected download.
 size_t tui_filter_records(const downloader_snapshot_t *snapshot, tui_filter_t filter,
                           size_t *indexes, uint64_t *selected) {
     size_t count = 0;
@@ -28,6 +32,8 @@ size_t tui_filter_records(const downloader_snapshot_t *snapshot, tui_filter_t fi
     return count;
 }
 
+// A retry gets a new attempt identity. Reset the rate window rather than
+// treating recovered bytes or counters from an older attempt as new traffic.
 void tui_rate_update(tui_rate_t *rate, const downloader_progress_t *progress) {
     if (rate->id != progress->id || rate->attempt != progress->attempt ||
         (rate->count && (progress->sample_ms < rate->samples[rate->count - 1].ms ||
@@ -59,6 +65,8 @@ int64_t tui_eta(int64_t total, int64_t live, double speed) {
     return rounded + (seconds > (double)rounded);
 }
 
+// URLs and server errors can contain terminal controls or malformed UTF-8.
+// Sanitize the displayed copy without changing the stored value used by the downloader.
 void tui_clean_text(const char *text, char *out, size_t capacity) {
     size_t used = 0;
     if (!capacity) return;

@@ -1,3 +1,5 @@
+// Server representation digests identify remote content; local sidecars protect
+// saved checkpoint bytes. A locally computed hash alone cannot identify a remote file.
 #include "hash.h"
 
 #include <openssl/evp.h>
@@ -73,6 +75,8 @@ static char* sidecar_path(const char *path) {
     return result;
 }
 
+// Bind a sidecar to its inclusive byte range as well as the content digest;
+// equal-sized pieces at different offsets must not be interchangeable.
 int hash_checkpoint_save(const char *path, int64_t start, int64_t end,
                          char output[65], file_error_t *error) {
     if (hash_sha256_file(path, output, error) != 0) return -1;
@@ -113,6 +117,8 @@ int hash_checkpoint_check(const char *path, int64_t start, int64_t end,
     return result;
 }
 
+// Hash the exact stream being copied, closing the gap between checking a
+// piece and assembling it. Callers discard the assembly if verification fails.
 int hash_checkpoint_append(FILE *output, const char *path, int64_t start, int64_t end, file_error_t *error) {
     FILE *input = file_open(path, "rb", error);
     if (input == NULL) return -1;

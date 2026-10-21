@@ -1,3 +1,5 @@
+// Input polling services idle callbacks while the user types or a script waits.
+// Download notices and cancellation countdowns must remain responsive at a prompt.
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -45,6 +47,8 @@ int console_read_line(const char *prompt, char **line, int (*idle)(void *), void
             }
             next_tick = now + 100;
         }
+        // Read only this line's bytes so nested prompts and piped menu scripts
+        // cannot lose input to buffering performed for a previous prompt.
         char bytes[4];
         size_t count = 0;
 #ifdef _WIN32

@@ -1,3 +1,5 @@
+// The downloader uses separate pools for scheduling, file coordination, and
+// transfer work, so a coordinator can join its workers without occupying their pool.
 //
 // Created by Usman Yusuf on 20/10/2026.
 //
@@ -134,6 +136,8 @@ void thread_sync_wait(thread_sync_t *sync) {
 #endif
 }
 
+// Relative/monotonic waits keep scheduler deadlines stable when wall-clock
+// time changes. Waking still requires the caller to recheck its protected predicate.
 int thread_sync_wait_for(thread_sync_t *sync, uint32_t milliseconds) {
 #ifdef _WIN32
     DWORD timeout = milliseconds == INFINITE ? INFINITE - 1 : milliseconds;
@@ -333,6 +337,8 @@ free_pool:
 #endif
 }
 
+// Allocate before locking, then recheck shutdown under the queue lock. A
+// rejected submission leaves the task argument owned by its caller.
 int thread_pool_submit(thread_pool_t *pool, void (*task)(void *), void *argument) {
     if (pool == NULL || task == NULL) {
         return -1;

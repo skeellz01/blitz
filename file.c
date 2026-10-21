@@ -1,3 +1,5 @@
+// Paths crossing module boundaries are UTF-8. This layer handles native path
+// conversion and the filesystem ordering needed for crash recovery.
 //
 // Created by Usman Yusuf on 20/10/2026.
 //
@@ -142,6 +144,8 @@ int file_check_directory(const char *path, file_error_t *error) {
     return fail(error, "Unable to reserve a directory check file");
 }
 
+// Make a path independent of future working-directory changes. This does not
+// resolve POSIX symlinks; service identity performs that stronger canonicalization.
 char* file_absolute(const char *path) {
     if (path == NULL || *path == '\0') return NULL;
 #ifdef _WIN32
@@ -321,6 +325,8 @@ int file_sync(FILE *stream, file_error_t *error) {
     return 0;
 }
 
+// Syncing file contents does not persist a renamed directory entry on POSIX.
+// Callers need both steps before reporting a replacement as durable.
 static int sync_parent(const char *path, file_error_t *error) {
 #ifdef _WIN32
     (void) path;
@@ -475,6 +481,8 @@ int file_read_all(const char *path, unsigned char **data, size_t *size, file_err
     return 0;
 }
 
+// Keep the old snapshot until the temporary is written, flushed, and closed.
+// The shared .tmp name assumes callers serialize writes to the same target.
 int file_write_atomic(const char *path, const void *data, size_t size, file_error_t *error) {
     if (path == NULL || (size != 0 && data == NULL) || strlen(path) > SIZE_MAX - 5) {
         errno = EINVAL;
@@ -539,6 +547,8 @@ void file_lock_close(file_lock_t *lock) {
     free(lock);
 }
 
+// Inspect links as links rather than descending into their targets, so cleanup
+// of checkpoint directories cannot intentionally traverse a linked directory tree.
 int file_remove_tree(const char *path, file_error_t *error) {
     int exists = file_exists(path, error);
     if (exists <= 0) return exists;
@@ -604,6 +614,8 @@ static int hex_digit(char digit) {
     return -1;
 }
 
+// Treat URL-derived names as a single portable basename: decoded separators,
+// control bytes, trailing dots/spaces, and Windows device names need sanitizing.
 static char* download_name(const char *url, int *fallback) {
     *fallback = 0;
     const char *scheme = url != NULL ? strstr(url, "://") : NULL;
@@ -688,6 +700,8 @@ static char* home_directory(void) {
     return home != NULL ? file_string_copy(home) : NULL;
 }
 #ifndef __APPLE__
+// Read the small XDG setting directly. Expand only the supported $HOME form;
+// this configuration is data and must never be evaluated by a shell.
 static char* linux_downloads(const char *home) {
     const char *config = getenv("XDG_CONFIG_HOME");
     char *directory = config != NULL && *config == '/' ? file_string_copy(config) : file_join(home, ".config");

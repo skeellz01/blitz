@@ -36,6 +36,7 @@ typedef struct {
     downloader_phase_t phase;
     int64_t live_bytes, received_bytes;
     unsigned workers;
+    int pause_requested; // Pause is pending until current requests settle.
 } downloader_progress_t;
 
 typedef struct {
@@ -91,6 +92,10 @@ int downloader_next_notice(downloader_t *context, downloader_notice_t *notice,
 int start_download(downloader_t *context, const char *url, uint64_t *out_id,
                    downloader_error_t *error);
 int resume_download(downloader_t *context, uint64_t id, downloader_error_t *error);
+// Toggle the latest scheduler state, not a potentially stale UI snapshot. A
+// resumed job can run independently of the manual queue; paused reports intent.
+int downloader_toggle_pause(downloader_t *context, uint64_t id, int *paused,
+                            downloader_error_t *error);
 typedef enum { DOWNLOAD_RECOVERY_REPLACE, DOWNLOAD_RECOVERY_RESTART, DOWNLOAD_RECOVERY_CANCEL } downloader_recovery_t;
 typedef struct {
     uint64_t id, issue_revision;
@@ -113,6 +118,25 @@ void downloader_snapshot_clear(downloader_snapshot_t *snapshot);
 // Stop dispatch, finish current requests/publication, checkpoint, and join threads.
 // Do not call other context operations concurrently with close.
 int downloader_close(downloader_t *context, downloader_error_t *error);
+
+// Browser callers must distinguish ownership acceptance from transfer completion.
+// Only the extension can confirm browser cancellation before committing ownership.
+typedef struct {
+    uint64_t id;
+    unsigned handoff;
+    db_status_t status;
+    char error[256];
+} downloader_browser_result_t;
+// Tokens are 1..96 ASCII letters/digits/-/_. Prepare validates without credentials
+// and saves a held job. Retrying a token never creates another job.
+int downloader_browser_prepare(downloader_t *context, const char *url, const char *token,
+    downloader_browser_result_t *result, downloader_error_t *error);
+int downloader_browser_lookup(downloader_t *context, const char *token,
+    downloader_browser_result_t *result, downloader_error_t *error); // 1 missing.
+int downloader_browser_commit(downloader_t *context, const char *token,
+    downloader_browser_result_t *result, downloader_error_t *error);
+int downloader_browser_abort(downloader_t *context, const char *token,
+    downloader_browser_result_t *result, downloader_error_t *error);
 
 // Divide a positive size into contiguous, nearly equal inclusive ranges.
 int downloader_partition(int64_t size, unsigned workers, unsigned index,

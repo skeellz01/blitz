@@ -17,7 +17,7 @@ The speed improvement will depend on the server and your internet connection. Mu
 
 ## Current progress
 
-Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. The Notcurses dashboard and console menu can queue downloads, show history, resume failed or paused jobs, and pause safely when closing. The dashboard adds live transfer progress, speed, ETA, keyboard/mouse navigation, and responsive detail panels.
+Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. A Chromium browser extension can automatically hand public downloads to a shared background service; see [browser setup](browser-extension/README.md). The Notcurses dashboard and console menu can queue downloads, show history, resume failed or paused jobs, and detach while the background service continues downloading. The dashboard adds live transfer progress, speed, ETA, keyboard/mouse navigation, and responsive detail panels.
 
 There are three active download slots. Each parallel download uses up to ten workers with equal contiguous shares: a 1024 MB file gives each worker about 102.4 MB. Shares differ by at most one byte when rounding is needed. Each worker requests its share in pieces of up to 4 MiB, saving completed pieces as recovery checkpoints. Three active downloads can therefore use up to thirty transfer workers.
 
@@ -26,7 +26,7 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 ## Planned
 
 - Add automatic retries and immediate request cancellation.
-- Validate Windows and Linux builds; current automated runs use macOS.
+- Validate native Windows/Linux and browser combinations; the CI matrix covers all three desktop platforms.
 - Add a browser extension to pass download links to Blitz.
 
 ## Built with
@@ -80,7 +80,9 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 | --- | --- |
 | ↑ / ↓ or j / k | Select a download |
 | Tab / Shift-Tab | Change filter |
-| Enter | Open scrollable download details |
+| Enter | Open / close scrollable download details |
+| Space | Pause / resume the highlighted queued, active, or paused download |
+| Esc | Close the current dialog, including download details |
 | n | Add a URL |
 | s | Start the queue |
 | r | Retry/resume the selected paused or failed job |
@@ -91,7 +93,9 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 | ? | Show help |
 | q | Quit, confirming checkpointed exit when downloads are active |
 
-Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. Every launch still starts with the queue stopped.
+Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. A new service starts with the manual queue stopped; captured browser jobs can start independently. Reopening the interface attaches to the current service state.
+
+Space pauses the highlighted download after its current requests finish and checkpoints are saved. A second press resumes that job when a slot is available, even with the manual queue stopped; other waiting jobs keep waiting. Paused downloads stay paused until explicitly resumed or the whole queue is started with `s`. Use `r` for failures and file-change recovery. Space still types spaces in form fields.
 
 Press `c` on the dashboard (or enter `c` at the console menu) to clear completed entries across all filters. Queued, active, paused, failed, and canceled downloads stay in the list. Downloaded files remain on disk, and cleared entries stay hidden after reopening. Retained `cleared` records reserve their job IDs so future downloads cannot reuse old checkpoint folders. Clearing also disables any on-complete action. The shortcut does not run while typing in a dialog; Ctrl-C still quits.
 
@@ -107,14 +111,14 @@ Run the built `blitz` executable and choose:
 2. **History/queue**: view statuses, queue positions, saved bytes, paths, and errors.
 3. **Retry/resume by ID**: put a failed or paused job at the queue's tail, keeping its ID.
 4. **Start queue**: allow up to three queued/paused jobs to run. Additional jobs wait in FIFO order.
-5. **Exit**: if jobs are active, confirm whether to pause and exit or return to the menu.
+5. **Exit**: detach from the background service. In `--standalone` mode, confirm whether to pause active jobs before exiting.
 6. **Settings**: view/change the default download directory, reset it to the platform default, or choose an on-complete action.
 7. **Enable on-complete action for this queue run**: explicitly authorize the saved Shutdown/Restart preference for this run.
 8. **Disable on-complete action**: disable the action and cancel its countdown. You can also enter `:cancel` at any input prompt.
 
-The queue always starts stopped, including after reopening Blitz. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; the console prints notices without repainting the download list.
+The manual queue starts stopped when a new service starts. Reopening Blitz attaches to the existing service; captured browser jobs can run independently of the manual queue. Once started, it keeps filling available slots as jobs finish or fail. Menu input remains responsive while transfers run. Progress is checkpointed in history; the console prints notices without repainting the download list.
 
-Confirmed exit stops new requests and waits for requests already in progress to finish. Completed pieces are saved and unfinished jobs become `paused`. A full-file request or publication already in progress finishes before exit. EOF also requests a checkpointed exit. After a forced termination, jobs left `ongoing` become `failed` with an interruption message; select Retry/resume to recover them.
+In standalone mode, confirmed exit stops new requests and waits for requests already in progress to finish. Completed pieces are saved and unfinished jobs become `paused`. A full-file request or publication already in progress finishes before exit. Standalone EOF also requests a checkpointed exit; ordinary EOF detaches from the service. After a forced termination, jobs left `ongoing` become `failed` with an interruption message; select Retry/resume to recover them.
 
 ## Persistent history and files
 
@@ -134,7 +138,7 @@ For isolated profiles or development, override the directories explicitly:
 ./build/blitz --data-dir /absolute/path/to/history --downloads-dir /absolute/path/to/output
 ```
 
-The CSV stores job IDs, queue order, URLs, destinations, statuses (`queued`, `ongoing`, `paused`, `completed`, `failed`, `needs_attention`, `canceled`), sizes, partition settings, generations, validators, errors, and timestamps. Fields support commas, quotes, and embedded newlines. Unknown schemas or malformed history cause an error and are preserved. A session lock prevents another process from using the same history simultaneously.
+The CSV stores job IDs, queue order, URLs, destinations, statuses (`queued`, `ongoing`, `paused`, `completed`, `failed`, `needs_attention`, `canceled`), sizes, partition settings, generations, validators, errors, and timestamps. Fields support commas, quotes, and embedded newlines. Unknown schemas or malformed history cause an error and are preserved. A session lock prevents another downloader process from using the same history simultaneously. Terminal clients and the native browser bridge share one background service rather than opening competing histories. Browser handoff identifiers and ownership states are included in version 3; valid earlier histories receive a backup before migration.
 
 Each successful CSV update replaces an entire synced snapshot atomically. Workers have separate files and send progress to the scheduler; only the scheduler updates history. A storage failure stops dispatch and requests a checkpointed shutdown.
 
@@ -174,7 +178,7 @@ The on-complete action is **Do nothing**, **Open file**, **Shut down**, or **Res
 
 Saving an on-complete preference **does not enable it**. Add work, select **Enable on-complete action for this queue run**, and start the queue. You can also enable the action while jobs are active. You cannot enable an on-complete action for an empty queue. A queue run lasts from its first dispatch until all active and eligible waiting jobs have drained. A 60-second countdown starts only if at least one job completed and every job attempted during that run succeeded. Historical failures do not prevent a later successful run.
 
-Countdown notices update even while console input is idle. Use **Disable on-complete action** or type `:cancel` and press Enter, including at a nested settings prompt. New downloads/retries, settings updates, failures, storage errors, and closing Blitz disable the action and cancel a pending countdown. Jobs added during a running period join that period, but require renewed explicit enabling. Every launch starts disabled. At expiry Blitz rechecks the queue, stops dispatch, uses the approval, and issues one request. A queued request remains cancellable until the action worker claims it for the OS. OS rejection is reported without automatic retry. After issuance, the OS controls the request.
+Countdown notices update even while console input is idle. Use **Disable on-complete action** or type `:cancel` and press Enter, including at a nested settings prompt. New downloads/retries, settings updates, failures, storage errors, and stopping the service (or closing standalone Blitz) disable the action and cancel a pending countdown. Jobs added during a running period join that period, but require renewed explicit enabling. Every new downloader/service starts disabled; detaching a terminal retains service state. At expiry Blitz rechecks the queue, stops dispatch, uses the approval, and issues one request. A queued request remains cancellable until the action worker claims it for the OS. OS rejection is reported without automatic retry. After issuance, the OS controls the request.
 
 Native integrations use argument arrays, without shell interpolation, `sudo`, or forced application closure:
 
@@ -191,3 +195,14 @@ The settings suite covers defaults, escaped/Unicode paths, corruption, failed at
 ## Why I'm building it
 
 I wanted to build my own downloader and understand what goes on behind it: making network requests, working with threads, and writing the downloaded data to disk. This is me putting those pieces together in one project.
+
+
+### Browser integration and background lifecycle
+
+See [browser-extension/README.md](browser-extension/README.md) for Chrome, Chromium, Brave, and Edge setup, per-user native-host registration, permissions, and recovery behavior.
+
+Ordinary `blitz` startup now attaches to or starts the background service. Exiting its TUI/console detaches while downloads continue. Use `blitz --stop-service` to checkpoint and stop, or `blitz --standalone` for the original exclusive pause-on-exit lifecycle. Custom instances use the same `--data-dir` for startup, viewing, and shutdown. Do not run a standalone owner against an active service's history.
+
+The browser extension captures public HTTP/HTTPS GET downloads by default and provides a capture toggle and **Download with Blitz** context-menu action. Captured jobs start without releasing older manual or paused jobs. Login cookies, POST bodies, browser-generated files, incognito downloads, and unsafe/ambiguous downloads are excluded. Build a loadable ZIP with `cmake --build build --target browser_extension_package`.
+
+The new browser test suites cover the native-host/service integration and mocked Chromium handoff races. GitHub Actions includes macOS, Linux, and Windows builds; browser-specific manual smoke validation remains necessary before release. The bridge vendors MIT-licensed [cJSON 1.7.19](vendor/cjson/LICENSE).

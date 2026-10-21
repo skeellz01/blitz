@@ -1,3 +1,5 @@
+// The scheduler is the sole database writer. Coordinators manage whole files;
+// their transfer workers report durable checkpoints back through its message queue.
 //
 // Created by Usman Yusuf on 20/10/2026.
 //
@@ -15,8 +17,11 @@
 #include <time.h>
 
 typedef struct active_job active_job_t;
+// Commands and worker events share one FIFO so cancellation, checkpoints, and
+// completion commits have an explicit order. Message routing relies on event grouping.
 typedef enum {
-    COMMAND_ADD, COMMAND_RESUME, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
+    COMMAND_BROWSER_PREPARE, COMMAND_BROWSER_LOOKUP, COMMAND_BROWSER_COMMIT, COMMAND_BROWSER_ABORT,
+    COMMAND_ADD, COMMAND_RESUME, COMMAND_TOGGLE_PAUSE, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
     COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ENABLE_ACTION, COMMAND_DISABLE_ACTION, COMMAND_NOTICE, COMMAND_RESOLVE, COMMAND_CLEAR,
     EVENT_ACTION_BEGIN, EVENT_ACTION,
     EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_FINISHED
@@ -32,11 +37,14 @@ typedef struct message {
     int result;
     char error[256];
     const char *url;
+    const char *browser_token;
+    downloader_browser_result_t *browser_result;
     uint64_t id;
     size_t cleared;
     active_job_t *job;
     int64_t bytes;
     int outcome;
+    int paused;
     char *destination;
     downloader_snapshot_t *snapshot;
     settings_t *settings;
@@ -78,6 +86,9 @@ struct downloader {
     size_t active_count;
     uint64_t next_attempt;
     int enabled;
+    // Explicit single-job resumes do not grant permission to start older work.
+    uint64_t *requested;
+    size_t requested_count;
     int closing;
     char fatal[256];
 };
@@ -114,6 +125,8 @@ static void notify(downloader_t *context, downloader_notice_kind_t kind, uint64_
     context->notices_tail = node;
 }
 
+// Revoke both the countdown and an unclaimed power request. Clearing only the
+// visible timer would leave an already queued action able to run.
 static void disable_on_complete_action(downloader_t *context, const char *reason) {
     thread_sync_lock(context->messages);
     int pending = context->pending_power != NULL;
@@ -140,6 +153,8 @@ struct active_job {
     db_record_t record; // Coordinator-owned copy; workers only read the plan.
     thread_sync_t *state;
     int paused;
+    // Let an already draining attempt finish before dispatching its resume.
+    int resume_requested;
     int failed;
     int identity_changed; // Workers set this under state; the coordinator records the issue.
     char failure[256];
@@ -258,6 +273,8 @@ static void pause_active(downloader_t *context) {
     }
 }
 
+// Stop dispatch after a durable-save failure: continuing could create files or
+// completion actions that the saved history cannot account for.
 static void storage_failure(downloader_t *context, const char *message) {
     if (context->fatal[0] == '\0') snprintf(context->fatal, sizeof(context->fatal), "%s", message);
     context->enabled = 0;
@@ -475,6 +492,8 @@ static int scan_parts(active_job_t *job, int64_t *completed) {
 
 typedef struct { active_job_t *job; unsigned index; } worker_t;
 
+// Each worker owns a disjoint inclusive range and advances by checkpoint-sized
+// requests. Pause/failure is observed between requests, preserving completed pieces.
 static void download_share(void *argument) {
     worker_t *worker = argument;
     active_job_t *job = worker->job;
@@ -530,6 +549,8 @@ static void download_share(void *argument) {
     }
 }
 
+// Re-read and verify each piece while copying it in range order. A checksum
+// checked earlier is insufficient if a local part changed before assembly.
 static int assemble(active_job_t *job, const char *ready) {
     file_error_t error = {0};
     char *temporary = temporary_path(ready);
@@ -648,6 +669,8 @@ static int resolve_destination_name(active_job_t *job) {
     return update ? choose_new_destination(job) : 0;
 }
 
+// Final publication can race unrelated writers even after a filename was
+// reserved in history. Resolve collisions again without overwriting their files.
 static int publish(active_job_t *job, const char *ready) {
     file_error_t error = {0};
     for (;;) {
@@ -700,6 +723,8 @@ static int candidate_matches(const db_record_t *record, const net_resource_info_
         strcmp(record->candidate_sha256, info->sha256) == 0;
 }
 
+// Re-probe before deciding whether saved pieces can be reused. A new transfer
+// generation isolates restarted content from checkpoints belonging to the old version.
 static int prepare_job(active_job_t *job) {
     net_resource_info_t info = {0};
     net_error_t net_error = {0};
@@ -775,6 +800,8 @@ static int prepare_job(active_job_t *job) {
     return 0;
 }
 
+// One coordinator owns a file attempt from validation through publication.
+// A verified ready file can finish an interrupted publication without fetching it again.
 static void coordinate_download(void *argument) {
     active_job_t *job = argument;
     file_error_t error = {0};
@@ -854,6 +881,8 @@ static void coordinate_download(void *argument) {
         outcome = job->record.issue != DB_ISSUE_NONE ? 2 : job->failed ? -1 : 1;
         thread_sync_unlock(job->state);
     }
+    // Keep recovery data until both publication and the scheduler's completed-history
+    // update succeed; either operation may be interrupted independently.
     int committed = event(job, EVENT_FINISHED, 0, outcome);
     if (outcome == 0 && committed == 0) {
         char relative[64];
@@ -880,6 +909,8 @@ static int save_record(downloader_t *context, db_record_t *record, char *error) 
     return 0;
 }
 
+// Reserve against both on-disk files and destinations held by other jobs. The
+// later exclusive publish remains necessary because external writers bypass history.
 static char* reserve_destination(downloader_t *context, const char *url, const char *effective_url,
                                  const char *directory, uint64_t own_id, char *error) {
     char *base = file_download_name_resolved(url, effective_url);
@@ -921,7 +952,11 @@ static int create_record(downloader_t *context, message_t *message) {
     record.etag = file_string_copy("");
     record.error = file_string_copy("");
     record.destination = reserve_destination(context, message->url, NULL, context->downloads_directory, 0, message->error);
-    record.status = DB_QUEUED;
+    if (message->browser_token != NULL) {
+        snprintf(record.browser_request, sizeof(record.browser_request), "%s", message->browser_token);
+        record.browser_handoff = message->kind == COMMAND_BROWSER_ABORT ? DB_BROWSER_ABORTED : DB_BROWSER_PREPARED;
+    }
+    record.status = record.browser_handoff == DB_BROWSER_ABORTED ? DB_CLEARED : DB_QUEUED;
     record.total_size = -1;
     record.created_at = record.updated_at = now_seconds();
     int result = -1;
@@ -943,6 +978,33 @@ static int copy_for_id(downloader_t *context, uint64_t id, db_record_t *record, 
     return 0;
 }
 
+// These permissions are scheduler-owned and last only for this service session.
+// Paused status remains durable; a resumed manual job does not become browser work.
+static int run_requested(downloader_t *context, uint64_t id) {
+    for (size_t i = 0; i < context->requested_count; i++)
+        if (context->requested[i] == id) return 1;
+    return 0;
+}
+
+static int request_run(downloader_t *context, uint64_t id, char *error) {
+    if (run_requested(context, id)) return 0;
+    uint64_t *grown = context->requested_count < SIZE_MAX / sizeof(*grown) - 1 ?
+        realloc(context->requested, (context->requested_count + 1) * sizeof(*grown)) : NULL;
+    if (grown == NULL) { snprintf(error, 256, "Unable to queue the selected download."); return -1; }
+    context->requested = grown;
+    context->requested[context->requested_count++] = id;
+    return 0;
+}
+
+static void forget_run(downloader_t *context, uint64_t id) {
+    for (size_t i = 0; i < context->requested_count; i++) if (context->requested[i] == id) {
+        context->requested[i] = context->requested[--context->requested_count];
+        return;
+    }
+}
+
+// Copy durable records and sample volatile counters under each job lock. The
+// caller owns the result and can retain it while scheduling continues.
 static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *error) {
     downloader_snapshot_t copy = {0};
     size_t count = db_count(context->database);
@@ -969,6 +1031,7 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
         if (job == NULL) continue;
         thread_sync_lock(job->state);
         copy.progress[copy.progress_count] = job->progress;
+        copy.progress[copy.progress_count].pause_requested = job->paused && !job->resume_requested;
         thread_sync_unlock(job->state);
         copy.progress[copy.progress_count++].sample_ms = clock_ms(context);
     }
@@ -1064,6 +1127,14 @@ static int handle_event(downloader_t *context, message_t *message) {
         }
         if (record.error == NULL) { snprintf(message->error, 256, "Unable to copy download result."); result = -1; }
     }
+    // A second Space can arrive after workers have observed the pause. Preserve
+    // that resume intent rather than clearing the flag beneath an exiting worker.
+    if (result == 0 && message->kind == EVENT_FINISHED && message->outcome == 1 &&
+        job->resume_requested && !context->closing) {
+        result = request_run(context, record.id, message->error);
+        if (result == 0) record.status = DB_QUEUED;
+        else storage_failure(context, message->error);
+    }
     if (result == 0 && context->fatal[0] == '\0') result = save_record(context, &record, message->error);
     else if (context->fatal[0] != '\0') { snprintf(message->error, 256, "%s", context->fatal); result = -1; }
     if (result != 0 && message->kind == EVENT_PLAN) storage_failure(context, message->error);
@@ -1092,13 +1163,17 @@ static int handle_event(downloader_t *context, message_t *message) {
     return result;
 }
 
+// Manual queue permission, browser auto-start, and single-job resumes are
+// independent. Paused rows and held/aborted handoffs remain ineligible.
 static void dispatch(downloader_t *context) {
-    while (context->enabled && !context->closing && context->fatal[0] == '\0' &&
+    while (!context->closing && context->fatal[0] == '\0' &&
            context->active_count < DOWNLOAD_ACTIVE_LIMIT) {
         const db_record_t *next = NULL;
         for (size_t i = 0; i < db_count(context->database); i++) {
             const db_record_t *record = db_at(context->database, i);
-            if ((record->status == DB_QUEUED || record->status == DB_PAUSED) &&
+            if (record->browser_handoff != DB_BROWSER_PREPARED && record->browser_handoff != DB_BROWSER_ABORTED &&
+                record->status == DB_QUEUED &&
+                (context->enabled || record->browser_auto_start || run_requested(context, record->id)) &&
                 (next == NULL || record->queue_order < next->queue_order)) next = record;
         }
         if (next == NULL) break;
@@ -1117,6 +1192,7 @@ static void dispatch(downloader_t *context) {
             storage_failure(context, "Unable to allocate active download state.");
             break;
         }
+        forget_run(context, next->id);
         job->progress.id = next->id;
         job->progress.attempt = ++context->next_attempt;
         job->progress.phase = DOWNLOAD_CHECKING;
@@ -1181,6 +1257,8 @@ static int update_settings(downloader_t *context, const settings_t *settings, ch
     return 0;
 }
 
+// The displayed issue revision is an optimistic concurrency check: a delayed
+// dialog must not authorize restarting a different source version.
 static int resolve_issue(downloader_t *context, const downloader_recovery_request_t *request, char *error) {
     db_record_t record = {0};
     int result = copy_for_id(context, request->id, &record, error);
@@ -1222,6 +1300,114 @@ static int resolve_issue(downloader_t *context, const downloader_recovery_reques
     if (result == 0) result = save_record(context, &record, error);
     db_record_clear(&record);
     return result;
+}
+
+static int toggle_pause(downloader_t *context, message_t *message) {
+    db_record_t record = {0};
+    if (copy_for_id(context, message->id, &record, message->error) != 0) return -1;
+    int result = 0;
+    if (record.issue != DB_ISSUE_NONE || record.browser_handoff == DB_BROWSER_PREPARED ||
+        (record.status != DB_ONGOING && record.status != DB_QUEUED && record.status != DB_PAUSED)) {
+        snprintf(message->error, 256, "Select an active, queued, or paused download. Use r to review failures or file-change warnings.");
+        result = -1;
+    } else if (record.status == DB_ONGOING) {
+        active_job_t *job = NULL;
+        for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++)
+            if (context->active[i] && context->active[i]->record.id == record.id) job = context->active[i];
+        if (job == NULL) { snprintf(message->error, 256, "The selected download is finishing. Try again after it updates."); result = -1; }
+        else {
+            thread_sync_lock(job->state);
+            message->paused = !(job->paused && !job->resume_requested);
+            job->paused = 1;
+            job->resume_requested = !message->paused;
+            thread_sync_unlock(job->state);
+        }
+    } else {
+        message->paused = record.status != DB_PAUSED;
+        if (!message->paused) result = request_run(context, record.id, message->error);
+        if (result == 0) {
+            record.status = message->paused ? DB_PAUSED : DB_QUEUED;
+            result = save_record(context, &record, message->error);
+        }
+        if (message->paused || result != 0) forget_run(context, record.id);
+    }
+    if (result == 0) disable_on_complete_action(context, "On-complete action disabled because a download was paused or resumed.");
+    db_record_clear(&record);
+    return result;
+}
+
+// Starting the whole queue remains an explicit request to resume saved pauses.
+// Normal dispatch only considers queued rows so a per-job pause stays paused.
+static int start_queue(downloader_t *context, char *error) {
+    for (size_t i = 0; i < db_count(context->database); i++) {
+        const db_record_t *saved = db_at(context->database, i);
+        if (saved->status != DB_PAUSED || saved->browser_handoff == DB_BROWSER_PREPARED ||
+            saved->browser_handoff == DB_BROWSER_ABORTED) continue;
+        db_record_t record = {0};
+        if (db_record_copy(&record, saved) != 0) { snprintf(error, 256, "Unable to copy paused download."); return -1; }
+        record.status = DB_QUEUED;
+        int result = save_record(context, &record, error);
+        db_record_clear(&record);
+        if (result != 0) return -1;
+    }
+    for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) if (context->active[i]) {
+        active_job_t *job = context->active[i];
+        thread_sync_lock(job->state);
+        if (job->paused) job->resume_requested = 1;
+        thread_sync_unlock(job->state);
+    }
+    context->enabled = 1;
+    return 0;
+}
+
+// Tokens bind a browser ownership decision to one durable job. Replays return
+// that job; only a prepared handoff can transition to committed or aborted.
+static int browser_command(downloader_t *context, message_t *message) {
+    const db_record_t *saved = NULL;
+    for (size_t i = 0; i < db_count(context->database); i++) {
+        const db_record_t *r = db_at(context->database, i);
+        if (!strcmp(r->browser_request, message->browser_token)) { saved = r; break; }
+    }
+    if (message->kind == COMMAND_BROWSER_PREPARE) {
+        disable_on_complete_action(context, "On-complete action disabled by a browser submission.");
+        if (saved && strcmp(saved->url, message->url)) {
+            snprintf(message->error, 256, "Request identifier is already bound to a different URL."); return -1;
+        }
+        if (!saved) {
+            if (create_record(context, message)) return -1;
+            db_get(context->database, message->id, &saved, NULL);
+        }
+    }
+    if (!saved && message->kind == COMMAND_BROWSER_ABORT) {
+        // A durable tombstone also aborts a prepare whose network validation is
+        // still running on another connection. It must never dispatch later.
+        message->url = "https://blitz.invalid/aborted-browser-handoff";
+        if (create_record(context, message)) return -1;
+        db_get(context->database, message->id, &saved, NULL);
+    }
+    if (!saved) return 1;
+    if (message->kind == COMMAND_BROWSER_COMMIT || message->kind == COMMAND_BROWSER_ABORT) {
+        if (saved->browser_handoff == DB_BROWSER_ABORTED && message->kind == COMMAND_BROWSER_COMMIT) {
+            snprintf(message->error, 256, "This handoff has been aborted."); return -1;
+        }
+        if (saved->browser_handoff == DB_BROWSER_PREPARED) {
+            db_record_t copy = {0};
+            if (db_record_copy(&copy, saved)) { snprintf(message->error, 256, "Unable to copy browser job."); return -1; }
+            int commit = message->kind == COMMAND_BROWSER_COMMIT;
+            copy.browser_handoff = commit ? DB_BROWSER_COMMITTED : DB_BROWSER_ABORTED; copy.browser_auto_start = commit;
+            if (!commit) copy.status = DB_CLEARED;
+            int result = save_record(context, &copy, message->error);
+            uint64_t id = copy.id; db_record_clear(&copy);
+            if (result) return -1;
+            db_get(context->database, id, &saved, NULL);
+            disable_on_complete_action(context, "On-complete action disabled by a browser handoff.");
+        }
+    }
+    message->browser_result->id = saved->id;
+    message->browser_result->handoff = saved->browser_handoff;
+    message->browser_result->status = saved->status;
+    snprintf(message->browser_result->error, 256, "%s", saved->error);
+    return 0;
 }
 
 static void scheduler_loop(void *argument) {
@@ -1316,6 +1502,8 @@ static void scheduler_loop(void *argument) {
                 context->enabled_action = action;
                 notify(context, DOWNLOAD_NOTICE_ENABLED, 0, action, "On-complete action enabled for this queue run only.");
             }
+        } else if (message->kind <= COMMAND_BROWSER_ABORT) {
+            message->result = browser_command(context, message);
         } else if (message->kind == COMMAND_ADD) {
             disable_on_complete_action(context, "On-complete action disabled because new work was submitted.");
             message->result = create_record(context, message);
@@ -1330,7 +1518,9 @@ static void scheduler_loop(void *argument) {
                 storage_failure(context, detail.message);
             }
         } else if (message->kind == COMMAND_START) {
-            context->enabled = 1;
+            message->result = start_queue(context, message->error);
+        } else if (message->kind == COMMAND_TOGGLE_PAUSE) {
+            message->result = toggle_pause(context, message);
         } else if (message->kind == COMMAND_RESOLVE) {
             disable_on_complete_action(context, "On-complete action disabled because a recovery decision was submitted.");
             message->result = resolve_issue(context, message->recovery_request, message->error);
@@ -1362,6 +1552,8 @@ static void scheduler_loop(void *argument) {
                 db_record_clear(&record);
             }
         }
+        // Closing cannot acknowledge early: coordinators and action workers still
+        // need this scheduler to receive their final events before teardown.
         if (message != close_request) acknowledge(context, message);
         dispatch(context);
         poll_actions(context);
@@ -1396,6 +1588,7 @@ static void release_context(downloader_t *context) {
     thread_sync_destroy(context->messages);
     free(context->data_directory);
     free(context->downloads_directory);
+    free(context->requested);
     free(context);
 }
 
@@ -1543,6 +1736,14 @@ int resume_download(downloader_t *context, uint64_t id, downloader_error_t *erro
     return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
 }
 
+int downloader_toggle_pause(downloader_t *context, uint64_t id, int *paused, downloader_error_t *error) {
+    if (context == NULL || paused == NULL) return fail(error, "A context and pause output are required.");
+    message_t message = {0}; message.kind = COMMAND_TOGGLE_PAUSE; message.id = id;
+    if (send_message(context, &message) != 0) return fail(error, message.error);
+    *paused = message.paused;
+    return 0;
+}
+
 int downloader_start_queue(downloader_t *context, downloader_error_t *error) {
     if (context == NULL) return fail(error, "A context is required.");
     message_t message = {0};
@@ -1582,4 +1783,48 @@ int downloader_resolve_issue(downloader_t *context, const downloader_recovery_re
     if (context == NULL || request == NULL) return fail(error, "A context and recovery request are required.");
     message_t message = {0}; message.kind = COMMAND_RESOLVE; message.recovery_request = request;
     return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+static int browser_request(downloader_t *context, message_kind_t kind, const char *url,
+    const char *token, downloader_browser_result_t *result, downloader_error_t *error) {
+    if (!context || !token || !result || !*token || strlen(token) > 96)
+        return fail(error, "A context, browser token (1..96 characters), and result are required.");
+    for (const char *p = token; *p; p++) if (!((*p >= 'a' && *p <= 'z') ||
+        (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
+        return fail(error, "Invalid browser request identifier.");
+    message_t message = {0}; message.kind = kind; message.url = url;
+    message.browser_token = token; message.browser_result = result;
+    int rc = send_message(context, &message);
+    return rc >= 0 ? rc : fail(error, message.error);
+}
+int downloader_browser_lookup(downloader_t *c, const char *t, downloader_browser_result_t *r, downloader_error_t *e) {
+    return browser_request(c, COMMAND_BROWSER_LOOKUP, NULL, t, r, e);
+}
+int downloader_browser_prepare(downloader_t *c, const char *url, const char *t,
+    downloader_browser_result_t *r, downloader_error_t *e) {
+    if (!url || strlen(url) > 16384 || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)))
+        return fail(e, "Only HTTP/HTTPS URLs up to 16 KiB are supported.");
+    const char *authority = strstr(url, "://") + 3;
+    size_t authority_length = strcspn(authority, "/?#");
+    if (!authority_length || memchr(authority, '@', authority_length))
+        return fail(e, "Browser URLs must not contain login credentials.");
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return fail(e, "Browser URLs must not contain control characters.");
+    // Cancel power actions before the potentially blocking public-link probe.
+    if (downloader_disable_on_complete_action(c, e)) return -1;
+    int existing = downloader_browser_lookup(c, t, r, e);
+    if (existing < 0) return -1;
+    // Probe outside the scheduler so slow public links do not block history or
+    // cancellation. The later command rechecks the token in case abort won the race.
+    if (existing == 1) {
+        net_file_info_t info = {0}; net_error_t detail = {0};
+        if (net_get_file_info_timeout(url, &info, 8000, &detail)) return fail(e, detail.message);
+    }
+    return browser_request(c, COMMAND_BROWSER_PREPARE, url, t, r, e);
+}
+int downloader_browser_commit(downloader_t *c, const char *t, downloader_browser_result_t *r, downloader_error_t *e) {
+    return browser_request(c, COMMAND_BROWSER_COMMIT, NULL, t, r, e);
+}
+int downloader_browser_abort(downloader_t *c, const char *t, downloader_browser_result_t *r, downloader_error_t *e) {
+    return browser_request(c, COMMAND_BROWSER_ABORT, NULL, t, r, e);
 }

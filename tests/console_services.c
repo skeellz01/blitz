@@ -18,6 +18,8 @@ static int fake_execute(void *argument, action_t action, const char *path, actio
     return fclose(output) == 0 ? 0 : -1;
 }
 
+// The test driver updates a file-backed clock while the console waits for
+// input, proving that idle callbacks service countdowns without another keystroke.
 static uint64_t fake_clock(void *argument) {
     (void) argument;
     char *path = file_join(test_directory, "test-clock");

@@ -39,6 +39,25 @@ int main(void) {
     event.id = NCKEY_BACKSPACE; CHECK(edit_input(&input, &event) == 0 && !*input.draft);
     event.id = 1000; CHECK(edit_input(&input, &event) == 0 && !strcmp(input.draft, "Ϩ"));
     free(input.draft);
-    puts("Notcurses Unicode clipping and lossless long-input editing passed.");
+    // All Enter encodings close details, while releases and scroll keys leave
+    // the dialog open. Escape retains the same close path.
+    ui_t details = {.cols=80,.rows=24,.dialog=D_DETAILS};
+    const uint32_t closes[] = {NCKEY_ENTER, '\r', '\n', NCKEY_ESC};
+    for (size_t i = 0; i < sizeof(closes) / sizeof(closes[0]); i++) {
+        details.dialog = D_DETAILS;
+        event = (ncinput){.id=closes[i],.evtype=NCTYPE_RELEASE};
+        CHECK(handle_input(&details, &event) == 0 && details.dialog == D_DETAILS);
+        event.evtype = NCTYPE_PRESS;
+        CHECK(handle_input(&details, &event) == 0 && details.dialog == D_NONE);
+    }
+    details.dialog = D_DETAILS; event.id = NCKEY_DOWN;
+    CHECK(handle_input(&details, &event) == 0 && details.dialog == D_DETAILS && details.detail_scroll == 1);
+    close_dialog(&details);
+    // A held Space cannot flip state repeatedly, even before a client exists.
+    event = (ncinput){.id=' ',.evtype=NCTYPE_REPEAT};
+    CHECK(handle_input(&details, &event) == 0 && !*details.notice);
+    event.evtype = NCTYPE_PRESS;
+    CHECK(handle_input(&details, &event) == 0 && strstr(details.notice, "Select a download"));
+    puts("Notcurses clipping, input editing, and detail toggle keys passed.");
     return 0;
 }

@@ -17,6 +17,10 @@ typedef enum {
     DB_ISSUE_NONE, DB_ISSUE_SOURCE_CHANGED, DB_ISSUE_IDENTITY_UNVERIFIABLE,
     DB_ISSUE_CHECKSUM_MISMATCH
 } db_issue_t;
+// Handoff ownership is separate from transfer status: a prepared row is held,
+// and committing grants auto-start without enabling the manual queue.
+typedef enum { DB_BROWSER_NONE, DB_BROWSER_PREPARED, DB_BROWSER_COMMITTED, DB_BROWSER_ABORTED } db_browser_handoff_t;
+
 typedef enum { DB_RECOVERY_NONE, DB_RECOVERY_REPLACE, DB_RECOVERY_RESTART } db_recovery_t;
 
 typedef struct {
@@ -48,6 +52,10 @@ typedef struct {
     int64_t candidate_size;
     int candidate_ranges;
     db_recovery_t recovery;
+    // Browser ownership: 0 ordinary, 1 held, 2 committed, 3 aborted.
+    char browser_request[97];
+    db_browser_handoff_t browser_handoff;
+    int browser_auto_start;
 
 } db_record_t;
 

@@ -181,7 +181,7 @@ static void test_database(const char *root) {
     db_close(database);
 
     // Unknown schemas and truncated quoted records must never be reset to empty.
-    char *version = strstr((char *) original, "\"2\",\"1\",\"1\"");
+    char *version = strstr((char *) original, "\"3\",\"1\",\"1\"");
     CHECK(version != NULL);
     version[1] = '9';
     CHECK(file_write_atomic(csv, original, original_size, &file_error) == 0);

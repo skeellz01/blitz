@@ -1,3 +1,5 @@
+// History is a durable snapshot, not a live view of worker memory. Mutations
+// replace the complete CSV before becoming visible through the in-memory records.
 //
 // Created by Usman Yusuf on 20/10/2026.
 //
@@ -18,12 +20,15 @@ struct db {
     size_t count;
 };
 
+// Column order is part of the on-disk schema. Legacy decoders accept known
+// prefixes explicitly; reordered or unknown headers must not be guessed.
 static const char *columns[] = {
     "version", "id", "queue_order", "url", "effective_url", "destination", "status",
     "total_size", "worker_count", "checkpoint_size", "generation", "completed_bytes",
     "etag", "error", "created_at", "updated_at", "expected_sha256", "actual_sha256",
     "issue", "issue_revision", "candidate_url", "candidate_effective_url", "candidate_etag",
-    "candidate_sha256", "candidate_size", "candidate_ranges", "recovery"
+    "candidate_sha256", "candidate_size", "candidate_ranges", "recovery",
+    "browser_request", "browser_handoff", "browser_auto_start"
 };
 #define COLUMN_COUNT (sizeof(columns) / sizeof(columns[0]))
 
@@ -76,8 +81,14 @@ int db_record_copy(db_record_t *destination, const db_record_t *source) {
     return 0;
 }
 
+// Validate combinations as well as scalar ranges. For example, a completed
+// record needs a durable generation and byte count, and browser flags need a token.
 static int valid_record(const db_record_t *record) {
     return record != NULL && record->id != 0 && record->queue_order != 0 &&
+           record->browser_handoff >= DB_BROWSER_NONE && record->browser_handoff <= DB_BROWSER_ABORTED &&
+           (record->browser_auto_start == 0 || record->browser_auto_start == 1) &&
+           ((record->browser_handoff == 0 && !*record->browser_request && !record->browser_auto_start) ||
+            (record->browser_handoff != 0 && *record->browser_request)) &&
            record->url != NULL && *record->url != '\0' && record->effective_url != NULL &&
            record->destination != NULL && *record->destination != '\0' &&
            record->etag != NULL && record->error != NULL &&
@@ -141,7 +152,7 @@ static int save(db_t *database, db_error_t *error) {
     }
     for (size_t i = 0; i < database->count; i++) {
         const db_record_t *record = &database->records[i];
-        char numbers[14][32];
+        char numbers[16][32];
         snprintf(numbers[0], 32, "%" PRIu64, record->id);
         snprintf(numbers[1], 32, "%" PRIu64, record->queue_order);
         snprintf(numbers[2], 32, "%" PRId64, record->total_size);
@@ -156,12 +167,15 @@ static int save(db_t *database, db_error_t *error) {
         snprintf(numbers[11], 32, "%" PRId64, record->candidate_size);
         snprintf(numbers[12], 32, "%d", record->candidate_ranges);
         snprintf(numbers[13], 32, "%d", (int) record->recovery);
-        const char *fields[] = {"2", numbers[0], numbers[1], record->url, record->effective_url,
+        snprintf(numbers[14], 32, "%u", record->browser_handoff);
+        snprintf(numbers[15], 32, "%d", record->browser_auto_start);
+        const char *fields[] = {"3", numbers[0], numbers[1], record->url, record->effective_url,
             record->destination, db_status_name(record->status), numbers[2], numbers[3], numbers[4],
             numbers[5], numbers[6], record->etag, record->error, numbers[7], numbers[8],
             record->expected_sha256, record->actual_sha256, numbers[9], numbers[10],
             record->candidate_url, record->candidate_effective_url, record->candidate_etag,
-            record->candidate_sha256, numbers[11], numbers[12], numbers[13]};
+            record->candidate_sha256, numbers[11], numbers[12], numbers[13],
+            record->browser_request, numbers[14], numbers[15]};
         for (size_t j = 0; j < COLUMN_COUNT; j++) {
             if (write_field(&buffer, fields[j], j + 1 == COLUMN_COUNT ? '\n' : ',') != 0) goto memory_error;
         }
@@ -235,7 +249,7 @@ static int signed_number(const char *text, int64_t *value) {
 
 static int decode_record(char **fields, size_t count, db_record_t *record) {
     uint64_t workers;
-    if (strcmp(fields[0], count == 16 ? "1" : "2") != 0 || unsigned_number(fields[1], &record->id) != 0 ||
+    if (strcmp(fields[0], count == 16 ? "1" : count == 27 ? "2" : "3") != 0 || unsigned_number(fields[1], &record->id) != 0 ||
         unsigned_number(fields[2], &record->queue_order) != 0 ||
         signed_number(fields[7], &record->total_size) != 0 ||
         unsigned_number(fields[8], &workers) != 0 || workers > 10 ||
@@ -271,6 +285,13 @@ static int decode_record(char **fields, size_t count, db_record_t *record) {
         record->recovery = (db_recovery_t) recovery;
         record->candidate_url = fields[20]; record->candidate_effective_url = fields[21]; record->candidate_etag = fields[22];
     } else if (record->status > DB_FAILED) return -1;
+    if (count == COLUMN_COUNT) {
+        uint64_t handoff, automatic;
+        if (strlen(fields[27]) > 96 || unsigned_number(fields[28], &handoff) || handoff > 3 ||
+            unsigned_number(fields[29], &automatic) || automatic > 1) return -1;
+        strcpy(record->browser_request, fields[27]);
+        record->browser_handoff = (db_browser_handoff_t) handoff; record->browser_auto_start = (int) automatic;
+    }
     return found && valid_record(record) ? 0 : -1;
 }
 
@@ -294,14 +315,15 @@ static int load(db_t *database, db_error_t *error) {
         }
         if (!row_end) result = -1;
         if (result == 0 && row == 0) {
-            if (count != 16 && count != COLUMN_COUNT) result = -1;
+            if (count != 16 && count != 27 && count != COLUMN_COUNT) result = -1;
             for (size_t i = 0; i < count; i++) if (strcmp(fields[i], columns[i]) != 0) result = -1;
             schema_columns = count;
         } else if (result == 0) {
             db_record_t record = {0};
             if (count != schema_columns || decode_record(fields, count, &record) != 0) result = -1;
             for (size_t i = 0; i < database->count && result == 0; i++) {
-                if (database->records[i].id == record.id || database->records[i].queue_order == record.queue_order) result = -1;
+                if (database->records[i].id == record.id || database->records[i].queue_order == record.queue_order ||
+                    (*record.browser_request && !strcmp(database->records[i].browser_request, record.browser_request))) result = -1;
             }
             if (result == 0) {
                 db_record_t copy = {0};
@@ -320,9 +342,9 @@ static int load(db_t *database, db_error_t *error) {
     }
     // Validate every legacy row before touching either history file. A synced
     // backup precedes replacement, so a failed migration remains recoverable.
-    if (result == 0 && schema_columns == 16) {
+    if (result == 0 && schema_columns != COLUMN_COUNT) {
         char *parent = file_parent(database->path);
-        char *backup = parent != NULL ? file_join(parent, "downloads.csv.v1.bak") : NULL;
+        char *backup = parent != NULL ? file_join(parent, schema_columns == 16 ? "downloads.csv.v1.bak" : "downloads.csv.v2.bak") : NULL;
         free(parent);
         int exists = backup != NULL ? file_exists(backup, &file_error) : -1;
         if (exists == 0) result = file_write_atomic(backup, bytes, size, &file_error);
@@ -384,6 +406,8 @@ int db_get(const db_t *database, uint64_t id, const db_record_t **record, db_err
     return 1;
 }
 
+// Hide completed rows rather than deleting them: retained IDs prevent a new
+// job from inheriting an older job's checkpoint directory.
 int db_clear_completed(db_t *database, size_t *cleared, db_error_t *error) {
     if (cleared != NULL) *cleared = 0;
     if (database == NULL) return fail(error, "A database is required.");
@@ -420,6 +444,8 @@ int db_next_numbers(const db_t *database, uint64_t *id, uint64_t *order, db_erro
     return 0;
 }
 
+// Copy the candidate before appending it. If saving fails, roll back the
+// logical row count so no unsaved job remains visible through the database API.
 int db_insert(db_t *database, const db_record_t *record, db_error_t *error) {
     if (database == NULL || !valid_record(record)) return fail(error, "Invalid download record.");
     for (size_t i = 0; i < database->count; i++) {
@@ -439,6 +465,8 @@ int db_insert(db_t *database, const db_record_t *record, db_error_t *error) {
     return 0;
 }
 
+// Replacement strings are copied before saving so callers can release their
+// records immediately and failed saves do not expose partially updated history.
 int db_update(db_t *database, const db_record_t *record, db_error_t *error) {
     if (database == NULL || !valid_record(record)) return fail(error, "Invalid download record.");
     size_t index = database->count;

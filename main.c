@@ -1,11 +1,14 @@
+// Select the process role before opening a client: a service owns downloads,
+// an ordinary terminal attaches to it, and standalone mode owns a local downloader.
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "downloader.h"
+#include "client.h"
 #include "console.h"
+#include "service.h"
 #ifdef BLITZ_HAS_TUI
 #include "tui.h"
 #endif
@@ -21,18 +24,20 @@
 #endif
 
 typedef struct {
-    downloader_t *context;
+    blitz_client_t *context;
     int countdown;
     int64_t displayed_seconds;
     uint64_t next_clock;
 } console_events_t;
 static console_events_t console_events;
 
+// Idle input callbacks drain notices and redraw countdowns without requiring
+// another keystroke. The client decides whether these events are local or remote.
 static int menu_events(void *argument) {
     console_events_t *events = argument;
     downloader_notice_t notice;
     int printed = 0;
-    while (downloader_next_notice(events->context, &notice, NULL) == 1) {
+    while (client_next_notice(events->context, &notice, NULL) == 1) {
         if (notice.kind == DOWNLOAD_NOTICE_COMPLETED)
             printf("\n[Blitz] Download #%" PRIu64 " completed: %s\n", notice.id, notice.message);
         else if (notice.kind == DOWNLOAD_NOTICE_NEEDS_ATTENTION)
@@ -51,7 +56,7 @@ static int menu_events(void *argument) {
     if (printed || (events->countdown && now >= events->next_clock)) {
         events->next_clock = now + 1000;
         downloader_snapshot_t state = {0};
-        if (downloader_history(events->context, &state, NULL) == 0) {
+        if (client_history(events->context, &state, NULL) == 0) {
             int64_t seconds = state.countdown_ms < 0 ? -1 : (state.countdown_ms + 999) / 1000;
             events->countdown = seconds >= 0;
             if (seconds >= 0 && seconds != events->displayed_seconds) {
@@ -71,7 +76,7 @@ static int read_line(const char *prompt, char **line) {
         int result = console_read_line(prompt, line, menu_events, &console_events);
         if (result <= 0 || strcmp(*line, ":cancel") != 0) return result;
         downloader_error_t error = {0};
-        if (downloader_disable_on_complete_action(console_events.context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        if (client_disable_on_complete_action(console_events.context, &error) != 0) fprintf(stderr, "%s\n", error.message);
         else puts("On-complete action disabled.");
         free(*line);
         *line = NULL;
@@ -79,11 +84,11 @@ static int read_line(const char *prompt, char **line) {
 }
 
 // Edit a copy. Only a validated, durable save replaces the scheduler's settings.
-static int settings_menu(downloader_t *context) {
+static int settings_menu(blitz_client_t *context) {
     downloader_error_t error = {0};
     settings_t settings = {0};
     char *override = NULL;
-    if (downloader_get_settings(context, &settings, &override, &error) != 0) {
+    if (client_get_settings(context, &settings, &override, &error) != 0) {
         fprintf(stderr, "%s\n", error.message);
         return 1;
     }
@@ -115,7 +120,7 @@ static int settings_menu(downloader_t *context) {
         free(action);
     }
     if (changed) {
-        if (downloader_update_settings(context, &settings, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        if (client_update_settings(context, &settings, &error) != 0) fprintf(stderr, "%s\n", error.message);
         else puts("Settings saved. Directory changes apply to new jobs; on-complete actions remain disabled.");
     }
     settings_clear(&settings);
@@ -158,13 +163,13 @@ static int parse_id(const char *text, uint64_t *id) {
     return number != 0 ? 0 : -1;
 }
 
-static int recover_or_resume(downloader_t *context, uint64_t id) {
+static int recover_or_resume(blitz_client_t *context, uint64_t id) {
     downloader_snapshot_t state = {0}; downloader_error_t error = {0};
-    if (downloader_history(context, &state, &error) != 0) { fprintf(stderr, "%s\n", error.message); return 1; }
+    if (client_history(context, &state, &error) != 0) { fprintf(stderr, "%s\n", error.message); return 1; }
     const db_record_t *record = NULL;
     for (size_t i = 0; i < state.count; i++) if (state.records[i].id == id) record = &state.records[i];
     if (record == NULL || record->issue == DB_ISSUE_NONE) {
-        if (resume_download(context, id, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        if (client_resume(context, id, &error) != 0) fprintf(stderr, "%s\n", error.message);
         else puts("Download requeued. Select Start queue if the queue is stopped.");
         downloader_snapshot_clear(&state); return 1;
     }
@@ -192,7 +197,7 @@ static int recover_or_resume(downloader_t *context, uint64_t id) {
     // The copied snapshot pins the displayed revision while the user decides.
     // The scheduler rejects it if the issue has since changed.
     if (submit) {
-        if (downloader_resolve_issue(context, &request, &error) != 0) fprintf(stderr, "%s\n", error.message);
+        if (client_resolve_issue(context, &request, &error) != 0) fprintf(stderr, "%s\n", error.message);
         else puts(request.choice == DOWNLOAD_RECOVERY_CANCEL ? "Download canceled. History and parts kept." :
             "Recovery queued. Select Start queue if the queue is stopped.");
     }
@@ -200,35 +205,52 @@ static int recover_or_resume(downloader_t *context, uint64_t id) {
     return read;
 }
 
-int main(int argc, char **argv) {
+static int run(int argc, char **argv) {
     downloader_config_t config = {0};
+    int service_mode = 0, stop_service = 0, standalone = 0, background = 0;
     int interface = 0; // 0 automatic, 1 TUI, 2 console.
     // Explicit paths are also useful when running isolated integration tests.
     for (int i = 1; i < argc; i++) {
         if (i + 1 < argc && strcmp(argv[i], "--data-dir") == 0) config.data_directory = argv[++i];
         else if (i + 1 < argc && strcmp(argv[i], "--downloads-dir") == 0) config.downloads_directory = argv[++i];
+        else if (strcmp(argv[i], "--background") == 0) background = 1;
+        else if (strcmp(argv[i], "--service") == 0) service_mode = 1;
+        else if (strcmp(argv[i], "--stop-service") == 0) stop_service = 1;
+        else if (strcmp(argv[i], "--standalone") == 0) standalone = 1;
         else if (strcmp(argv[i], "--tui") == 0 && interface == 0) interface = 1;
         else if (strcmp(argv[i], "--console") == 0 && interface == 0) interface = 2;
         else {
-            fprintf(stderr, "Usage: blitz [--tui | --console] [--data-dir PATH] [--downloads-dir PATH]\n");
+            fprintf(stderr, "Usage: blitz [--tui | --console | --service | --stop-service] [--standalone] [--data-dir PATH] [--downloads-dir PATH]\n");
             return EXIT_FAILURE;
         }
     }
+    downloader_error_t error = {0};
+    if ((service_mode + stop_service + standalone > 1) || ((service_mode || stop_service) && interface)) {
+        fputs("Choose either an interface, service, stop-service, or standalone mode.\n", stderr); return EXIT_FAILURE;
+    }
+    if (background && (!service_mode || ipc_redirect_log(&config, &error))) return EXIT_FAILURE;
+    if (service_mode || stop_service) {
+        int result = service_mode ? blitz_service_run(&config, &error) : blitz_service_stop(&config, &error);
+        if (result) fprintf(stderr, "%s\n", error.message);
+        return result ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+    // An ordinary terminal owns a connection, not download lifetime. Service
+    // mode was handled above, before the facade could try to launch another owner.
+    client_set_standalone(standalone);
 #ifndef BLITZ_HAS_TUI
     if (interface == 1) {
         fputs("This build has no Notcurses TUI. Rebuild with -DBLITZ_TUI=ON.\n", stderr);
         return EXIT_FAILURE;
     }
 #endif
-    downloader_error_t error = {0};
-    downloader_t *context = NULL;
+    blitz_client_t *context = NULL;
 #ifdef BLITZ_CONSOLE_TESTING
     // This separate test executable always uses fakes, including for on-complete actions.
     if (config.data_directory == NULL) return EXIT_FAILURE;
     downloader_services_t services = console_test_services(config.data_directory);
-    int opened = downloader_open_with_services(&config, &services, &context, &error);
+    int opened = client_open_with_services(&config, &services, &context, &error);
 #else
-    int opened = downloader_open(&config, &context, &error);
+    int opened = client_open(&config, &context, &error);
 #endif
     if (opened != 0) {
         fprintf(stderr, "%s\n", error.message);
@@ -244,8 +266,8 @@ int main(int argc, char **argv) {
         if (result != -2 || interface == 1) {
             if (result != 0) fprintf(stderr, "%s\n", error.message);
             // Start at column zero after Notcurses restores the saved cursor.
-            puts("\nFinishing current requests and saving checkpoints...");
-            int closed = downloader_close(context, &error);
+            puts(client_is_remote(context) ? "\nDetached. Downloads continue in the background." : "\nFinishing current requests and saving checkpoints...");
+            int closed = client_close(context, &error);
             if (closed != 0) fprintf(stderr, "%s\n", error.message);
             return result == 0 && closed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
         }
@@ -254,11 +276,11 @@ int main(int argc, char **argv) {
 #endif
     console_events.context = context;
     puts("Blitz: 3 active downloads, up to 10 workers per file.");
-    puts("Saved work waits until you choose Start queue.");
+    puts("Manual jobs wait until you choose Start queue. Captured browser jobs start automatically.");
     int exit_status = EXIT_SUCCESS;
     for (;;) {
         downloader_snapshot_t history = {0};
-        if (downloader_history(context, &history, &error) != 0) {
+        if (client_history(context, &history, &error) != 0) {
             fprintf(stderr, "%s\n", error.message);
             exit_status = EXIT_FAILURE;
             break;
@@ -276,7 +298,7 @@ int main(int argc, char **argv) {
         if (read <= 0) {
             if (read < 0) exit_status = EXIT_FAILURE;
             downloader_snapshot_clear(&history);
-            puts("\nFinishing current requests and saving checkpoints...");
+            puts(client_is_remote(context) ? "\nDetached. Downloads continue in the background." : "\nFinishing current requests and saving checkpoints...");
             break;
         }
         if (strcmp(choice, "1") == 0) {
@@ -284,7 +306,7 @@ int main(int argc, char **argv) {
             read = read_line("File URL: ", &url);
             if (read > 0) {
                 uint64_t id;
-                if (start_download(context, url, &id, &error) == 0)
+                if (client_add(context, url, &id, &error) == 0)
                     printf("Saved download #%" PRIu64 ".%s\n", id,
                            history.queue_running ? "" : " Select Start queue to begin.");
                 else fprintf(stderr, "%s\n", error.message);
@@ -292,7 +314,7 @@ int main(int argc, char **argv) {
             free(url);
         } else if (strcmp(choice, "2") == 0) {
             downloader_snapshot_clear(&history);
-            if (downloader_history(context, &history, &error) == 0) print_history(&history);
+            if (client_history(context, &history, &error) == 0) print_history(&history);
             else fprintf(stderr, "%s\n", error.message);
         } else if (strcmp(choice, "3") == 0) {
             char *text = NULL;
@@ -304,14 +326,14 @@ int main(int argc, char **argv) {
             }
             free(text);
         } else if (strcmp(choice, "4") == 0) {
-            if (downloader_start_queue(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            if (client_start_queue(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else puts("Queue started.");
         } else if (strcmp(choice, "5") == 0) {
             downloader_snapshot_clear(&history);
-            if (downloader_history(context, &history, &error) != 0) {
+            if (client_history(context, &history, &error) != 0) {
                 fprintf(stderr, "%s\n", error.message);
                 read = -1;
-            } else if (history.active != 0) {
+            } else if (history.active != 0 && !client_is_remote(context)) {
                 char prompt[128];
                 snprintf(prompt, sizeof(prompt), "%zu download(s) active. Pause at checkpoints and exit? [y/N]: ", history.active);
                 char *answer = NULL;
@@ -327,18 +349,18 @@ int main(int argc, char **argv) {
             free(choice);
             downloader_snapshot_clear(&history);
             if (read < 0) exit_status = EXIT_FAILURE;
-            puts("Finishing current requests and saving checkpoints...");
+            puts(client_is_remote(context) ? "Detached. Downloads continue in the background." : "Finishing current requests and saving checkpoints...");
             break;
         } else if (strcmp(choice, "6") == 0) read = settings_menu(context);
         else if (strcmp(choice, "7") == 0) {
-            if (downloader_enable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            if (client_enable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else puts("On-complete action enabled. A successful run starts a cancellable 60-second countdown.");
         } else if (strcmp(choice, "8") == 0) {
-            if (downloader_disable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            if (client_disable_on_complete_action(context, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else puts("On-complete action disabled.");
         } else if (strcmp(choice, "c") == 0) {
             size_t cleared = 0;
-            if (downloader_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
+            if (client_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else printf("Cleared %zu completed entries. Files kept. On-complete action disabled.\n", cleared);
         } else puts("Choose a menu number from 1 to 8, or c to clear the queue list.");
         free(choice);
@@ -346,9 +368,11 @@ int main(int argc, char **argv) {
         if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }
     }
     fflush(stdout);
-    if (downloader_close(context, &error) != 0) {
+    if (client_close(context, &error) != 0) {
         fprintf(stderr, "%s\n", error.message);
         exit_status = EXIT_FAILURE;
     }
     return exit_status;
 }
+
+int main(int argc, char **argv) { return ipc_main(run, argc, argv); }

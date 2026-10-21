@@ -1,3 +1,5 @@
+// The terminal renders owned snapshots through the client facade; it never
+// reads scheduler-owned records directly. Dialog state survives snapshot refreshes.
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -36,7 +38,7 @@
 typedef enum { D_NONE, D_ADD, D_SETTINGS, D_HELP, D_DETAILS, D_QUIT, D_ENABLE_ACTION, D_RECOVERY, D_LINK } dialog_t;
 typedef struct { int y, x, w; uint32_t key; } hit_t;
 typedef struct {
-    downloader_t *context;
+    blitz_client_t *context;
     struct notcurses *nc;
     struct ncplane *screen, *modal, *banner;
     struct ncreader *reader;
@@ -190,7 +192,7 @@ static uint32_t status_color(db_status_t status) {
 
 static const char *status_label(ui_t *u, const db_record_t *r) {
     const downloader_progress_t *p = progress(u, r->id);
-    return p ? phases[p->phase] : r->status == DB_QUEUED ? "Queued" : r->status == DB_PAUSED ? "Paused" :
+    return p ? (p->pause_requested ? "Pausing" : phases[p->phase]) : r->status == DB_QUEUED ? "Queued" : r->status == DB_PAUSED ? "Paused" :
            r->status == DB_COMPLETED ? "Completed" : r->status == DB_FAILED ? "Failed" : r->status == DB_NEEDS_ATTENTION ? "Needs attention" :
            r->status == DB_CANCELED ? "Canceled" : "Checking";
 }
@@ -200,9 +202,11 @@ static void notify_ui(ui_t *u, const char *message, uint32_t color) {
     u->notice_color = color; u->notice_until = actions_monotonic_ms() + 8000;
 }
 
+// Keep the previous view until a new snapshot and its filter index can be
+// allocated; asynchronous job updates must not leave selection pointing into freed data.
 static int refresh(ui_t *u, downloader_error_t *error) {
     downloader_snapshot_t next = {0};
-    if (downloader_history(u->context, &next, error) != 0) return -1;
+    if (client_history(u->context, &next, error) != 0) return -1;
     size_t *visible = realloc(u->visible, (next.count ? next.count : 1) * sizeof(*visible));
     if (!visible) { downloader_snapshot_clear(&next); snprintf(error->message, sizeof(error->message), "Unable to allocate the download list."); return -1; }
     u->visible = visible;
@@ -221,7 +225,7 @@ static int refresh(ui_t *u, downloader_error_t *error) {
         if (slot < DOWNLOAD_ACTIVE_LIMIT) tui_rate_update(&u->rates[slot], p);
     }
     downloader_notice_t n;
-    while (downloader_next_notice(u->context, &n, NULL) == 1) {
+    while (client_next_notice(u->context, &n, NULL) == 1) {
         const char *message = n.kind == DOWNLOAD_NOTICE_COUNTDOWN ?
             "Queue completed successfully. Press F8 to disable the on-complete action." : n.message;
         if (n.kind == DOWNLOAD_NOTICE_NEEDS_ATTENTION) {
@@ -277,7 +281,7 @@ static int open_dialog(ui_t *u, dialog_t dialog) {
     if (dialog == D_QUIT || dialog == D_ENABLE_ACTION) u->focus = 0; // Stay/cancel is selected.
     if (dialog == D_SETTINGS || dialog == D_ENABLE_ACTION) {
         downloader_error_t e = {0};
-        if (downloader_get_settings(u->context, &u->settings, &u->override, &e) != 0) {
+        if (client_get_settings(u->context, &u->settings, &u->override, &e) != 0) {
             close_dialog(u); notify_ui(u, e.message, RED); return 0;
         }
         if (dialog == D_ENABLE_ACTION && u->settings.completion_action != SETTINGS_ACTION_SHUTDOWN &&
@@ -298,6 +302,8 @@ static int open_dialog(ui_t *u, dialog_t dialog) {
     return create_modal(u);
 }
 
+// Rebuild only terminal planes on resize. Canonical draft text and recovery
+// selections live in ui_t, so narrow layouts cannot discard user input.
 static int reflow(ui_t *u) {
     if (u->banner) { ncplane_destroy(u->banner); u->banner = NULL; }
     destroy_modal(u);
@@ -481,7 +487,11 @@ static void draw_reader(ui_t *u) {
         cursor_columns -= codepoint_width(u->draft, u->input_view);
         u->input_view = next_codepoint(u->draft, u->input_view);
     }
-    ncreader_clear(u->reader);
+    // Reader writes move the hardware cursor for every glyph. Paint only the
+    // backing plane here; draw_modal positions the caret after the text is ready.
+    ncplane_erase(plane);
+    ncplane_cursor_move_yx(plane, 0, 0);
+    ncplane_set_channels(plane, channels(WHITE, SELECT));
     int columns = 0;
     for (size_t i = u->input_view; u->draft[i];) {
         int cw = codepoint_width(u->draft, i);
@@ -492,12 +502,14 @@ static void draw_reader(ui_t *u) {
                next_codepoint(u->draft, end) - i < sizeof(glyph))
             end = next_codepoint(u->draft, end);
         memcpy(glyph, u->draft + i, end - i); glyph[end - i] = 0;
-        ncreader_write_egc(u->reader, glyph);
+        ncplane_putegc(plane, glyph, NULL);
         columns += cw; i = end;
     }
     ncplane_cursor_move_yx(plane, 0, cursor_columns);
 }
 
+// Cursor positions are UTF-8 byte offsets, while display widths are columns.
+// Move/delete over a base code point and following zero-width combining marks.
 static int edit_input(ui_t *u, const ncinput *in) {
     uint32_t key = in->id;
     size_t length = strlen(u->draft), cursor = u->input_cursor;
@@ -601,8 +613,8 @@ static void draw_modal(ui_t *u) {
         button(u, p, 16, 25, "Cancel", u->focus == 4, (UI_BUTTON_BASE + 4));
     } else if (u->dialog == D_HELP) {
         const char *lines[] = {
-            "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open scrollable details",
-            "ACTIONS", "n  Add URL             s  Start queue", "r  Retry / resume      ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
+            "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open / close details",
+            "ACTIONS", "Space  Pause / resume    r  Retry / resume", "n  Add URL    s  Start queue    ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
             "c  Clear completed      q  Quit   Esc Close dialog", "Mouse: click filters, downloads and buttons; wheel scrolls.",
             "FORMS", "Tab selects fields/buttons. Enter activates. Esc discards.",
             "In the URL field, Enter queues; Ctrl-S adds and starts.", "Global shortcuts stay out of your typed URLs and paths."};
@@ -610,13 +622,13 @@ static void draw_modal(ui_t *u) {
             text(u, p, 3 + (int)i, 3, w - 6, i == 0 || i == 4 || i == 10 ? CYAN : WHITE, PANEL, lines[i]);
     } else if (u->dialog == D_DETAILS) {
         draw_details(u, p, 1, 1, w - 2, h - 3, u->detail_scroll);
-        text(u, p, h - 2, 3, w - 6, MUTED, PANEL, "Up / Down or mouse wheel to scroll. Esc to return.");
+        text(u, p, h - 2, 3, w - 6, MUTED, PANEL, "Up / Down or mouse wheel to scroll. Enter / Esc to return.");
     } else if (u->dialog == D_QUIT) {
-        fmt(u, p, 3, 3, w - 6, WHITE, PANEL, "%zu active download(s). Pause safely and exit?", u->snapshot.active);
+        fmt(u, p, 3, 3, w - 6, WHITE, PANEL, client_is_remote(u->context) ? "%zu active download(s). Detach and keep downloading?" : "%zu active download(s). Pause safely and exit?", u->snapshot.active);
         text(u, p, 5, 3, w - 6, MUTED, PANEL, "Current requests finish before checkpoints are saved.");
         text(u, p, 6, 3, w - 6, MUTED, PANEL, "Downloads can be resumed next time you open Blitz.");
         button(u, p, 9, 3, "Stay", u->focus == 0, (UI_BUTTON_BASE + 0));
-        button(u, p, 9, 17, "Pause & exit", u->focus == 1, (UI_BUTTON_BASE + 1));
+        button(u, p, 9, 17, client_is_remote(u->context) ? "Detach" : "Pause & exit", u->focus == 1, (UI_BUTTON_BASE + 1));
     } else if (u->dialog == D_ENABLE_ACTION) {
         fmt(u, p, 3, 3, w - 6, AMBER, PANEL, "Enable %s for this queue run?", settings_action_name(u->settings.completion_action));
         text(u, p, 5, 3, w - 6, MUTED, PANEL, "A fully successful run starts a 60-second countdown.");
@@ -643,7 +655,7 @@ static int draw(ui_t *u) {
     if (u->cols < 80 || u->rows < 24) {
         text(u, u->screen, u->rows / 2 - 1, 1, u->cols - 2, CYAN, BG, "BLITZ  /  A little more room, please.");
         text(u, u->screen, u->rows / 2 + 1, 1, u->cols - 2, WHITE, BG, "Resize to at least 80 columns x 24 rows.");
-        text(u, u->screen, u->rows - 1, 1, u->cols - 2, MUTED, BG, u->small_quit ? "q again: confirm pause & exit / F8 Disable action" : "Downloads continue. q Quit / F8 Disable action");
+        text(u, u->screen, u->rows - 1, 1, u->cols - 2, MUTED, BG, u->small_quit ? (client_is_remote(u->context) ? "q again: detach / F8 Disable action" : "q again: confirm pause & exit / F8 Disable action") : "Downloads continue. q Quit / F8 Disable action");
         if (u->snapshot.countdown_ms >= 0)
             fmt(u, u->screen, 0, 0, u->cols, BG, AMBER, "%s in %" PRId64 "s | F8 DISABLE",
                 settings_action_name(u->snapshot.enabled_action), (u->snapshot.countdown_ms + 999) / 1000);
@@ -654,7 +666,7 @@ static int draw(ui_t *u) {
     fmt(u, u->screen, 1, 3, 40, CYAN, BG, "%s  B L I T Z ", u->ascii ? ">>" : "↯");
     text(u, u->screen, 2, 3, 55, MUTED, BG, "DOWNLOAD MANAGER");
     fmt(u, u->screen, 1, u->cols - 27, 24, u->snapshot.queue_running ? GREEN : AMBER, BG,
-        "%s  QUEUE %s", u->snapshot.queue_running ? (u->frame % 10 < 5 ? "*" : "+") : "o",
+        "%s  MANUAL %s", u->snapshot.queue_running ? (u->frame % 10 < 5 ? "*" : "+") : "o",
         u->snapshot.queue_running ? "RUNNING" : "STOPPED");
     size_t waiting = 0, completed = 0;
     double aggregate = 0;
@@ -664,7 +676,7 @@ static int draw(ui_t *u) {
     }
     for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++) aggregate += u->rates[i].speed;
     int card = (u->cols - 7) / 4;
-    const char *labels[] = {"ACTIVE SLOTS", "TRANSFER SPEED", "IN THE QUEUE", "COMPLETED"};
+    const char *labels[] = {"ACTIVE JOBS", "TRANSFER SPEED", "IN THE QUEUE", "COMPLETED"};
     char values[4][64], rate[48]; size_text((int64_t)aggregate, rate);
     snprintf(values[0], 64, "%zu / %d", u->snapshot.active, DOWNLOAD_ACTIVE_LIMIT);
     snprintf(values[1], 64, "%s/s", rate); snprintf(values[2], 64, "%zu waiting", waiting); snprintf(values[3], 64, "%zu files", completed);
@@ -689,10 +701,14 @@ static int draw(ui_t *u) {
         text(u, u->screen, u->rows - 5, dx + 2, dw - 4, MUTED, PANEL, "Enter to inspect full details");
     }
     const char *notice = actions_monotonic_ms() < u->notice_until ? u->notice :
-        u->snapshot.queue_running ? "Queue is running. New downloads join this run." : "Ready when you are. Add a URL, then start the queue.";
+        u->snapshot.queue_running ? "Manual queue is running. New downloads join this run." :
+        u->snapshot.active ? "Downloads are running. The manual queue is stopped." : "Ready when you are. Add a URL, then start the manual queue.";
     text(u, u->screen, u->rows - 3, 3, u->cols - 6, actions_monotonic_ms() < u->notice_until ? u->notice_color : MUTED, BG, notice);
-    const char *shortcuts[] = {"n Add", "s Start", "r Resume", "c Clear", u->cols < 110 ? ", Set" : ", Settings", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
-    const uint32_t keys[] = {'n','s','r','c',',','a',NCKEY_F08,'?','q'};
+    db_record_t *current = selected(u);
+    const downloader_progress_t *current_progress = current ? progress(u, current->id) : NULL;
+    const char *pause_shortcut = current && (current->status == DB_PAUSED || (current_progress && current_progress->pause_requested)) ? "Space Resume" : "Space Pause";
+    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "c Clear", u->cols < 110 ? ", Set" : ", Settings", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
+    const uint32_t keys[] = {'n','s',' ','c',',','a',NCKEY_F08,'?','q'};
     x = 3;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         int w = (int)strlen(shortcuts[i]); text(u, u->screen, u->rows - 1, x, w, CYAN, BG, shortcuts[i]);
@@ -743,7 +759,7 @@ static int activate(ui_t *u, int focus) {
         downloader_recovery_request_t request = {u->recovery_record.id, u->recovery_record.issue_revision,
             u->dialog == D_LINK ? DOWNLOAD_RECOVERY_REPLACE : focus == 2 ? DOWNLOAD_RECOVERY_RESTART : DOWNLOAD_RECOVERY_CANCEL,
             u->dialog == D_LINK ? u->draft : NULL};
-        if (downloader_resolve_issue(u->context, &request, &error) != 0) {
+        if (client_resolve_issue(u->context, &request, &error) != 0) {
             snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
         }
         int canceled = request.choice == DOWNLOAD_RECOVERY_CANCEL;
@@ -762,10 +778,10 @@ static int activate(ui_t *u, int focus) {
             snprintf(u->dialog_error, sizeof(u->dialog_error), "Enter one HTTP or HTTPS URL, without spaces."); free(url); return 0;
         }
         uint64_t id;
-        int result = start_download(u->context, start, &id, &error); free(url);
+        int result = client_add(u->context, start, &id, &error); free(url);
         if (result) { snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0; }
         close_dialog(u); u->selected = id; u->filter = TUI_ALL;
-        if (focus == 2) action_result(u, downloader_start_queue(u->context, &error), &error, "Download added. Queue started.");
+        if (focus == 2) action_result(u, client_start_queue(u->context, &error), &error, "Download added. Queue started.");
         else notify_ui(u, "Download added. Press s to start if the queue is stopped.", CYAN);
     } else if (u->dialog == D_SETTINGS) {
         if (focus == 4) { close_dialog(u); return 0; }
@@ -781,7 +797,7 @@ static int activate(ui_t *u, int focus) {
         if (focus == 2) { u->settings.completion_action = (completion_action_t)((u->settings.completion_action + 1) % 4); return 0; }
         char *directory = file_string_copy(u->draft ? u->draft : ""); if (!directory) return -1;
         free(u->settings.download_directory); u->settings.download_directory = directory;
-        if (downloader_update_settings(u->context, &u->settings, &error)) {
+        if (client_update_settings(u->context, &u->settings, &error)) {
             snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message); return 0;
         }
         close_dialog(u); notify_ui(u, "Settings saved. New jobs use the effective directory. On-complete action disabled.", CYAN);
@@ -789,7 +805,7 @@ static int activate(ui_t *u, int focus) {
         if (focus == 1) u->quitting = 1; else close_dialog(u);
     } else if (u->dialog == D_ENABLE_ACTION) {
         if (focus == 0) close_dialog(u);
-        else if (downloader_enable_on_complete_action(u->context, &error)) snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
+        else if (client_enable_on_complete_action(u->context, &error)) snprintf(u->dialog_error, sizeof(u->dialog_error), "%s", error.message);
         else { close_dialog(u); notify_ui(u, "On-complete action enabled for this run. F8 disables it everywhere.", AMBER); }
     } else close_dialog(u);
     return 0;
@@ -800,7 +816,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     if (in->evtype == NCTYPE_RELEASE) return 0;
     if (key == NCKEY_RESIZE) return reflow(u);
     if (key == NCKEY_F08) {
-        downloader_error_t e = {0}; action_result(u, downloader_disable_on_complete_action(u->context, &e), &e, "On-complete action disabled."); return 0;
+        downloader_error_t e = {0}; action_result(u, client_disable_on_complete_action(u->context, &e), &e, "On-complete action disabled."); return 0;
     }
     if (key == NCKEY_EOF || key == (uint32_t)-1) { u->quitting = 1; return 0; }
     if (key == NCKEY_BUTTON1) {
@@ -833,7 +849,8 @@ static int handle_input(ui_t *u, ncinput *in) {
         if (key >= (UI_BUTTON_BASE + 0) && key <= (UI_BUTTON_BASE + 4)) { u->focus = (int)(key - UI_BUTTON_BASE); return activate(u, u->focus); }
         if (key == NCKEY_ESC) { close_dialog(u); return 0; }
         if (u->dialog == D_DETAILS) {
-            if (key == NCKEY_DOWN || key == 'j' || key == NCKEY_SCROLL_DOWN) { if (u->detail_scroll < 4096) u->detail_scroll++; }
+            if (key == NCKEY_ENTER || key == '\r' || key == '\n') close_dialog(u);
+            else if (key == NCKEY_DOWN || key == 'j' || key == NCKEY_SCROLL_DOWN) { if (u->detail_scroll < 4096) u->detail_scroll++; }
             else if (key == NCKEY_UP || key == 'k' || key == NCKEY_SCROLL_UP) { if (u->detail_scroll) u->detail_scroll--; }
             return 0;
         }
@@ -863,6 +880,19 @@ static int handle_input(ui_t *u, ncinput *in) {
         u->filter = (tui_filter_t)((u->filter + (ncinput_shift_p(in) ? TUI_FILTER_COUNT - 1 : 1)) % TUI_FILTER_COUNT); u->offset = 0;
         u->count = tui_filter_records(&u->snapshot, u->filter, u->visible, &u->selected);
     } else if (key == NCKEY_ENTER || key == '\r' || key == '\n') { if (selected(u)) return open_dialog(u, selected(u)->issue != DB_ISSUE_NONE ? D_RECOVERY : D_DETAILS); }
+    else if (key == ' ') {
+        // Holding Space must not repeatedly reverse a pending pause. Read the
+        // latest scheduler state so rapid presses do not depend on UI refreshes.
+        if (in->evtype == NCTYPE_REPEAT) return 0;
+        db_record_t *r = selected(u);
+        if (!r) notify_ui(u, "Select a download to pause / resume.", AMBER);
+        else {
+            downloader_error_t e = {0}; int paused = 0;
+            int result = client_toggle_pause(u->context, r->id, &paused, &e);
+            action_result(u, result, &e, paused ? "Pause requested. Current requests finish before checkpoints are saved." :
+                          "Download resumed. Waiting for an available download slot.");
+        }
+    }
     else if (key == 'n') return open_dialog(u, D_ADD);
     else if (key == ',') return open_dialog(u, D_SETTINGS);
     else if (key == '?') return open_dialog(u, D_HELP);
@@ -871,20 +901,20 @@ static int handle_input(ui_t *u, ncinput *in) {
         if (u->snapshot.active) return open_dialog(u, D_QUIT); else u->quitting = 1;
     } else if (key == 'c') {
         downloader_error_t e = {0}; size_t cleared = 0;
-        if (downloader_clear_completed(u->context, &cleared, &e) != 0) notify_ui(u, e.message, RED);
+        if (client_clear_completed(u->context, &cleared, &e) != 0) notify_ui(u, e.message, RED);
         else {
             char message[160];
             snprintf(message, sizeof(message), "Cleared %zu completed entries. Files kept. On-complete action disabled.", cleared);
             notify_ui(u, message, CYAN);
         }
     } else if (key == 's') {
-        downloader_error_t e = {0}; action_result(u, downloader_start_queue(u->context, &e), &e, "Queue started. Downloads are on their way.");
+        downloader_error_t e = {0}; action_result(u, client_start_queue(u->context, &e), &e, "Queue started. Downloads are on their way.");
     } else if (key == 'r') {
         db_record_t *r = selected(u);
         if (r && r->issue != DB_ISSUE_NONE) return open_dialog(u, D_RECOVERY);
         if (!r || (r->status != DB_PAUSED && r->status != DB_FAILED)) notify_ui(u, "Select a paused or failed download to retry / resume.", AMBER);
         else {
-            downloader_error_t e = {0}; action_result(u, resume_download(u->context, r->id, &e), &e, "Download requeued. Press s if the queue is stopped.");
+            downloader_error_t e = {0}; action_result(u, client_resume(u->context, r->id, &e), &e, "Download requeued. Press s if the queue is stopped.");
         }
     }
     return 0;
@@ -913,7 +943,7 @@ static void restore_failed_init(const struct termios *saved) {
 }
 #endif
 
-int tui_run(downloader_t *context, downloader_error_t *error) {
+int tui_run(blitz_client_t *context, downloader_error_t *error) {
     downloader_error_t local = {0}; if (!error) error = &local;
     if (!context) { snprintf(error->message, sizeof(error->message), "A downloader context is required."); return -2; }
     ui_t u = {0}; u.context = context;
@@ -972,6 +1002,8 @@ int tui_run(downloader_t *context, downloader_error_t *error) {
         if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
         ncinput input = {0}; input.id = notcurses_get(u.nc, &deadline, &input);
         int input_failed = 0;
+        // Bound an input burst so sustained mouse/key events cannot starve
+        // progress refreshes, countdowns, or signal handling.
         for (unsigned batch = 0; input.id && batch < 256 && !u.quitting; batch++) {
             if (handle_input(&u, &input)) { input_failed = 1; break; }
             if (batch + 1 < 256) {
@@ -986,7 +1018,7 @@ int tui_run(downloader_t *context, downloader_error_t *error) {
     if (result == 0) {
         close_dialog(&u);
         ncplane_erase(u.screen);
-        text(&u, u.screen, u.rows / 2, 3, u.cols - 6, CYAN, BG, "Saving your place. Finishing requests and checkpointing...");
+        text(&u, u.screen, u.rows / 2, 3, u.cols - 6, CYAN, BG, client_is_remote(u.context) ? "Detaching. Downloads continue in the background..." : "Saving your place. Finishing requests and checkpointing...");
         notcurses_render(u.nc);
     }
     close_dialog(&u);

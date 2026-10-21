@@ -36,6 +36,7 @@ void net_cleanup(void);
 
 // Returns 0 on success or -1 on failure. error may be NULL for every operation.
 // Metadata is written to info only on success. Unknown sizes remain -1.
+int net_get_file_info_timeout(const char *url, net_file_info_t *info, long timeout_ms, net_error_t *error);
 int net_get_file_info(const char *url, net_file_info_t *info, net_error_t *error);
 int net_get_resource_info(const char *url, net_resource_info_t *info, net_error_t *error);
 void net_resource_info_clear(net_resource_info_t *info);

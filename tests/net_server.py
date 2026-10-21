@@ -12,6 +12,8 @@ import threading
 DATA = bytes(range(256)) * 32
 
 
+# Routes deliberately return ignored ranges, malformed metadata, and truncated
+# bodies. These are protocol fixtures, not examples of production HTTP handling.
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
