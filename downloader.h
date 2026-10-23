@@ -37,6 +37,7 @@ typedef struct {
     int64_t live_bytes, received_bytes;
     unsigned workers;
     int pause_requested; // Pause is pending until current requests settle.
+    int cancel_requested; // Cancellation is saved; active requests are aborting.
 } downloader_progress_t;
 
 typedef struct {
@@ -96,6 +97,9 @@ int resume_download(downloader_t *context, uint64_t id, downloader_error_t *erro
 // resumed job can run independently of the manual queue; paused reports intent.
 int downloader_toggle_pause(downloader_t *context, uint64_t id, int *paused,
                             downloader_error_t *error);
+// Cancel queued/paused/running work and retain history and completed checkpoints.
+// An accepted cancel aborts requests; final publication already begun must finish.
+int downloader_cancel(downloader_t *context, uint64_t id, downloader_error_t *error);
 typedef enum { DOWNLOAD_RECOVERY_REPLACE, DOWNLOAD_RECOVERY_RESTART, DOWNLOAD_RECOVERY_CANCEL } downloader_recovery_t;
 typedef struct {
     uint64_t id, issue_revision;

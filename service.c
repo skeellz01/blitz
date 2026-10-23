@@ -173,8 +173,8 @@ static int process(service_t *s, const cJSON *j, cJSON *out, downloader_error_t 
         thread_sync_lock(s->sync);
         bj_u64(out, "notice_cursor", s->sequence);
         thread_sync_unlock(s->sync);
-        const char *operations[] = {"toggle_pause", "clear"};
-        cJSON_AddItemToObject(out, "operations", cJSON_CreateStringArray(operations, 2));
+        const char *operations[] = {"toggle_pause", "clear", "cancel"};
+        cJSON_AddItemToObject(out, "operations", cJSON_CreateStringArray(operations, 3));
         return rc;
     }
     if (!strcmp(op, "prepare") || !strcmp(op, "commit") || !strcmp(op, "abort") || !strcmp(op, "lookup")) {
@@ -246,6 +246,11 @@ static int process(service_t *s, const cJSON *j, cJSON *out, downloader_error_t 
         if (!rc)
             bj_u64(out, "cleared", count);
         return rc;
+    }
+    if (!strcmp(op, "cancel")) {
+        uint64_t id;
+        if (bj_read_u64(j, "job_id", &id) || !id) return fail(e, "Invalid job ID.");
+        return downloader_cancel(d, id, e);
     }
     if (!strcmp(op, "toggle_pause")) {
         uint64_t id;

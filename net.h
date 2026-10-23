@@ -22,7 +22,7 @@ typedef struct {
     char sha256[65]; // Whole-representation Repr-Digest only; empty if unavailable.
 } net_resource_info_t;
 
-typedef enum { NET_ERROR_OTHER, NET_ERROR_SOURCE_CHANGED, NET_ERROR_METADATA } net_error_kind_t;
+typedef enum { NET_ERROR_OTHER, NET_ERROR_SOURCE_CHANGED, NET_ERROR_METADATA, NET_ERROR_CANCELED } net_error_kind_t;
 typedef struct {
     net_error_kind_t kind;
     long http_status;     // 0 if no HTTP response was received.
@@ -63,6 +63,17 @@ int net_download_range_guarded(const char *effective_url, const char *etag,
 // the accepted delta, never probe/redirect data. Observers must not block or call
 // scheduler APIs; argument must remain alive until the request returns.
 typedef void (*net_progress_fn)(void *argument, int64_t bytes);
+// Cancellation is polled during connection/probing and idle transfers as well
+// as body writes. Return nonzero to abort; never call scheduler APIs here.
+typedef int (*net_cancel_fn)(void *argument);
+int net_get_resource_info_cancelable(const char *url, net_resource_info_t *info,
+    net_cancel_fn cancel, void *argument, net_error_t *error);
+int net_download_range_guarded_cancelable(const char *effective_url, const char *etag,
+    int64_t total_size, int64_t start, int64_t end, FILE *output,
+    net_progress_fn progress, net_cancel_fn cancel, void *argument, net_error_t *error);
+int net_download_file_checked_cancelable(const char *effective_url, const char *etag, int64_t size,
+    const char *sha256, FILE *output, net_progress_fn progress, net_cancel_fn cancel, void *argument,
+    char server_sha256[65], net_error_t *error);
 int net_download_file_progress(const char *url, FILE *output,
                               net_progress_fn progress, void *argument, net_error_t *error);
 int net_download_range_guarded_progress(const char *effective_url, const char *etag,

@@ -136,6 +136,7 @@ def run(root):
             assert not native(config, "prepare", request_id="bad-url", url="file:///etc/passwd")["ok"]
             assert not native(config, "stop")["ok"], "Native host exposed service controls"
             assert not native(config, "toggle_pause", job_id=manual["job_id"])["ok"]
+            assert not native(config, "cancel", job_id=manual["job_id"])["ok"], "Native host exposed terminal cancellation"
             assert not rpc(data, "toggle_pause", job_id=held["job_id"])["ok"], "Aborted handoff was resumed"
             # Real transfer validation fails before browser ownership is taken.
             assert not native(config, "prepare", request_id="unavailable", url="http://127.0.0.1:1/unavailable")["ok"]
@@ -200,6 +201,19 @@ def run(root):
             assert snapshot["queue_running"] == "0"
             assert next(r for r in snapshot["records"] if r["id"] == manual["job_id"])["status"] == "0"
             assert not rpc(data, "toggle_pause", job_id=selected)["ok"], "Completed job was restarted"
+            # Console cancellation travels through the client facade and stops
+            # in-flight HTTP requests without waiting for the server's gate.
+            canceled = rpc(data, "add", url=base + "/gated/ipc-cancel.zip")["job_id"]
+            assert rpc(data, "toggle_pause", job_id=canceled)["paused"] is True
+            assert rpc(data, "toggle_pause", job_id=canceled)["paused"] is False
+            wait(lambda: server.held["/gated/ipc-cancel.zip"] == 10, "active transfer before console cancel")
+            cancellation = subprocess.run(args, input=f"x\n{canceled}\n5\n".encode(), capture_output=True, timeout=10)
+            assert cancellation.returncode == 0 and b"Download canceled" in cancellation.stdout, (cancellation.stdout, cancellation.stderr)
+            wait(lambda: history(data)["active"] == "0", "HTTP requests stopped after console cancel", timeout=5)
+            saved = next(r for r in history(data)["records"] if r["id"] == canceled)
+            assert saved["status"] == "6" and not Path(saved["destination"]).exists(), saved
+            server.gate("/gated/ipc-cancel.zip").set()
+            assert not rpc(data, "cancel", job_id=selected)["ok"], "Completed file was canceled"
             assert stop(data).returncode == 0
             # Abrupt service death releases ownership but preserves held work.
             owner = subprocess.Popen([BLITZ, "--service", "--data-dir", str(data), "--downloads-dir", str(downloads)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

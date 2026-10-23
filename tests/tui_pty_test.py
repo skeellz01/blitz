@@ -473,12 +473,44 @@ def test_pause_toggle(executable, root, state, base):
         terminal.close()
 
 
+def test_cancel_ui(executable, root, state, base):
+    terminal = Terminal(executable, root)
+    try:
+        terminal.send("n" + base + "/gated/ui-cancel.zip\r")
+        terminal.wait("Download added")
+        terminal.send(" "); terminal.wait("Paused")
+        terminal.send(" "); terminal.wait("Download resumed")
+        deadline = time.monotonic() + 6
+        while state.held["/gated/ui-cancel.zip"] != 10 and time.monotonic() < deadline:
+            terminal.pump()
+        assert state.held["/gated/ui-cancel.zip"] == 10
+        terminal.send("x")
+        terminal.wait("Download canceled")
+        terminal.wait("Canceled")
+        terminal.wait("0 / 3", timeout=5)
+        with (root / "data" / "downloads.csv").open(newline="") as source:
+            record = next(csv.DictReader(source))
+        assert record["status"] == "canceled" and not Path(record["destination"]).exists()
+        # Form text must not invoke the cancel shortcut.
+        terminal.send("n" + base + "/normal/x-in-url.zip")
+        terminal.wait("x-in-url.zip")
+        terminal.send(b"\x1b")
+        state.gate("/gated/ui-cancel.zip").set()
+        terminal.send("rs")
+        terminal.wait("1 files", timeout=12)
+        terminal.send("q"); terminal.finish()
+    finally:
+        state.release_all(); terminal.close()
+
+
 def test_service_ui(executable, root, state, base):
     pause_root = root / "pause"
     try:
         test_pause_toggle(executable, pause_root, state, base)
+        test_cancel_ui(executable, pause_root / "cancel", state, base)
     finally:
         subprocess.run([executable, "--stop-service", "--data-dir", str(pause_root / "data")], capture_output=True, timeout=90)
+        subprocess.run([executable, "--stop-service", "--data-dir", str(pause_root / "cancel" / "data")], capture_output=True, timeout=90)
     restart_root = root / "restart"
     terminal = Terminal(executable, restart_root)
     try:
@@ -536,6 +568,8 @@ def main():
             test_clear_completed(executable, Path(temporary) / "clear-completed", state, base)
         with fixture() as (state, base):
             test_pause_toggle(executable, Path(temporary) / "pause-toggle", state, base)
+        with fixture() as (state, base):
+            test_cancel_ui(executable, Path(temporary) / "cancel", state, base)
         if len(sys.argv) > 2:
             with fixture() as (state, base):
                 test_recovery_ui(executable, os.path.abspath(sys.argv[2]), Path(temporary) / "recovery", state, base)

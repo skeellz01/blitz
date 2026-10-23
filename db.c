@@ -99,7 +99,7 @@ static int valid_record(const db_record_t *record) {
            (!*record->expected_sha256 || hash_sha256_valid(record->expected_sha256)) &&
            (!*record->actual_sha256 || hash_sha256_valid(record->actual_sha256)) &&
            (!*record->candidate_sha256 || hash_sha256_valid(record->candidate_sha256)) &&
-           ((record->status != DB_NEEDS_ATTENTION && record->status != DB_CANCELED) ||
+           ((record->status != DB_NEEDS_ATTENTION && (record->status != DB_CANCELED || record->issue == DB_ISSUE_NONE)) ||
             (record->issue != DB_ISSUE_NONE && record->issue_revision > 0)) &&
            record->total_size >= -1 && record->worker_count <= 10 &&
            record->checkpoint_size >= 0 && record->checkpoint_size <= 4 * 1024 * 1024 &&

@@ -194,8 +194,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             state.gate(route).wait(40)
         # Metadata probes must finish even for a gated route. Hold only transfer
         # requests so tests can prepare jobs before deciding when body bytes arrive.
-        if not probe and ranged and (route.startswith("/gated/") or
-                (route.startswith(("/pause/", "/crash/")) and start not in STARTS)):
+        hold_transfer = not probe and ranged and (route.startswith("/gated/") or
+            (route.startswith(("/pause/", "/crash/")) and start not in STARTS))
+        if hold_transfer or (route.startswith("/cancel-probe/") and probe) or (route == "/ignore/cancel-full.bin" and not probe):
             gate = state.gate(route)
             with state.lock:
                 state.held[route] += 1
@@ -464,7 +465,7 @@ def main():
     environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
     with tempfile.TemporaryDirectory(prefix="blitz-downloader-") as temporary:
         root = Path(temporary)
-        for mode in ("toggle-pause", "clear-queue", "range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
+        for mode in ("cancel", "toggle-pause", "clear-queue", "range-unavailable", "restart-filename", "recovery", "replacement-unproven", "repeated-change", "checkpoint-integrity", "digests", "progress-resume", "progress", "basic", "filenames", "queue", "saved-queue", "pause", "changed", "changing", "publication", "storage-failure",
                      "action-directories", "power-success", "power-cancel", "action-failure", "action-storage", "settings-failure", "pending-power-cancel", "power-pause"):
             with fixture() as (_, base):
                 subprocess.run([executable, mode, base, str(root / mode)],

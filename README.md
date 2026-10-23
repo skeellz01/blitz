@@ -82,11 +82,12 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 | Tab / Shift-Tab | Change filter |
 | Enter | Open / close scrollable download details |
 | Space | Pause / resume the highlighted queued, active, or paused download |
+| x | Cancel the highlighted running, queued, or paused download; keep checkpoints |
 | b | Browser integration: register the bridge and open extension installation |
 | Esc | Close the current dialog, including download details |
 | n | Add a URL |
 | s | Start the queue |
-| r | Retry/resume the selected paused or failed job |
+| r | Retry/resume the selected paused, failed, or canceled job |
 | c | Clear completed entries from the queue list; keep downloaded files |
 | , | Edit settings |
 | a | Enable on-complete action for this queue run |
@@ -97,6 +98,8 @@ Use `--tui` to require the dashboard or `--console` to select the console explic
 Click filters, rows, footer shortcuts, or dialog buttons; the mouse wheel moves through downloads or scrolls open details. In forms, Tab selects fields/buttons, Enter activates, and Esc cancels. Enter in the URL field adds to the queue; Ctrl-S or **Add & Start** also starts all eligible waiting jobs. Adding to a running queue lets the scheduler dispatch the new job normally. A new service starts with the manual queue stopped; captured browser jobs can start independently. Reopening the interface attaches to the current service state.
 
 Space pauses the highlighted download after its current requests finish and checkpoints are saved. A second press resumes that job when a slot is available, even with the manual queue stopped; other waiting jobs keep waiting. Paused downloads stay paused until explicitly resumed or the whole queue is started with `s`. Use `r` for failures and file-change recovery. Space still types spaces in form fields.
+
+Press `x` to cancel the selected download, or choose `x` in the console and enter its ID. Cancel aborts active HTTP requests, including metadata and full-file requests, and stops further dispatch for that job. The dashboard shows **Canceling** while requests stop, then **Canceled**. History and completed checkpoints remain available; press `r` (console: Retry/resume by ID) to explicitly retry, then start the queue if it is stopped. Starting the queue alone does not restart canceled jobs. Cancellation disables on-complete actions and does not affect other downloads. A file whose final publication has already begun finishes normally and cannot be canceled. The shortcut stays inactive while typing in dialogs.
 
 An older background service can remain running after rebuilding Blitz. Blitz detects missing pause support and offers **Restart service**, also available in Settings and as console option `9`. Restart finishes current requests and saves checkpoints before launching the current executable with the same queue and directory override. Active jobs stay paused until explicitly resumed; declining keeps the existing service running. Other attached clients may disconnect during replacement.
 
@@ -112,7 +115,7 @@ Run the built `blitz` executable and choose:
 
 1. **New download**: enter a URL. Blitz saves a job ID and reserves a filename in Downloads.
 2. **History/queue**: view statuses, queue positions, saved bytes, paths, and errors.
-3. **Retry/resume by ID**: put a failed or paused job at the queue's tail, keeping its ID.
+3. **Retry/resume by ID**: put a failed, paused, or canceled job at the queue's tail, keeping its ID.
 4. **Start queue**: allow up to three queued/paused jobs to run. Additional jobs wait in FIFO order.
 5. **Exit**: detach from the background service. In `--standalone` mode, confirm whether to pause active jobs before exiting.
 6. **Settings**: view/change the default download directory, reset it to the platform default, or choose an on-complete action.

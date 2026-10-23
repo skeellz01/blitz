@@ -21,10 +21,10 @@ typedef struct active_job active_job_t;
 // completion commits have an explicit order. Message routing relies on event grouping.
 typedef enum {
     COMMAND_BROWSER_PREPARE, COMMAND_BROWSER_LOOKUP, COMMAND_BROWSER_COMMIT, COMMAND_BROWSER_ABORT,
-    COMMAND_ADD, COMMAND_RESUME, COMMAND_TOGGLE_PAUSE, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
+    COMMAND_ADD, COMMAND_RESUME, COMMAND_TOGGLE_PAUSE, COMMAND_CANCEL, COMMAND_START, COMMAND_HISTORY, COMMAND_CLOSE,
     COMMAND_GET_SETTINGS, COMMAND_SET_SETTINGS, COMMAND_ENABLE_ACTION, COMMAND_DISABLE_ACTION, COMMAND_NOTICE, COMMAND_RESOLVE, COMMAND_CLEAR,
     EVENT_ACTION_BEGIN, EVENT_ACTION,
-    EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_FINISHED
+    EVENT_PLAN, EVENT_CHECKPOINT, EVENT_DESTINATION, EVENT_PUBLISH_BEGIN, EVENT_FINISHED
 } message_kind_t;
 
 typedef struct action_job action_job_t;
@@ -155,6 +155,7 @@ struct active_job {
     int paused;
     // Let an already draining attempt finish before dispatching its resume.
     int resume_requested;
+    int canceled, publishing;
     int failed;
     int identity_changed; // Workers set this under state; the coordinator records the issue.
     char failure[256];
@@ -255,9 +256,17 @@ static void transfer_phase(active_job_t *job, downloader_phase_t phase) {
     thread_sync_unlock(job->state);
 }
 
+static int job_canceled(void *argument) {
+    active_job_t *job = argument;
+    thread_sync_lock(job->state);
+    int canceled = job->canceled;
+    thread_sync_unlock(job->state);
+    return canceled;
+}
+
 static int job_stopped(active_job_t *job) {
     thread_sync_lock(job->state);
-    int stopped = job->paused || job->failed;
+    int stopped = job->paused || job->failed || job->canceled;
     thread_sync_unlock(job->state);
     return stopped;
 }
@@ -449,8 +458,8 @@ static int valid_part(active_job_t *job, const char *path, int64_t start, int64_
         return -1;
     }
     net_error_t network = {0};
-    result = net_download_range_guarded(job->record.effective_url, job->record.etag,
-        job->record.total_size, start, start + expected - 1, remote, &network);
+    result = net_download_range_guarded_cancelable(job->record.effective_url, job->record.etag,
+        job->record.total_size, start, start + expected - 1, remote, NULL, job_canceled, job, &network);
     if (result != 0) { network_failure(job, &network); fclose(remote); return -1; }
     char original[65];
     if (fseek(remote, 0, SEEK_SET) != 0 || hash_sha256_stream(remote, original, error) != 0 ||
@@ -475,7 +484,7 @@ static int scan_parts(active_job_t *job, int64_t *completed) {
             job_failure(job, "The saved worker partition is invalid.");
             return -1;
         }
-        while (start <= end) {
+        while (start <= end && !job_canceled(job)) {
             int64_t length = end - start + 1;
             if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
             char *path = piece_path(job, start, start + length - 1);
@@ -521,9 +530,9 @@ static void download_share(void *argument) {
             int result = -1;
             if (output == NULL) job_failure(job, file_error.message);
             else {
-                result = net_download_range_guarded_progress(job->record.effective_url, job->record.etag,
+                result = net_download_range_guarded_cancelable(job->record.effective_url, job->record.etag,
                     job->record.total_size, start, start + length - 1, output,
-                    transfer_progress, job, &net_error);
+                    transfer_progress, job_canceled, job, &net_error);
                 if (result != 0) network_failure(job, &net_error);
                 if (result == 0 && file_sync(output, &file_error) != 0) {
                     result = -1;
@@ -568,7 +577,7 @@ static int assemble(active_job_t *job, const char *ready) {
             result = -1;
             break;
         }
-        while (start <= end && result == 0) {
+        while (start <= end && result == 0 && !job_canceled(job)) {
             int64_t length = end - start + 1;
             if (length > job->record.checkpoint_size) length = job->record.checkpoint_size;
             char *path = piece_path(job, start, start + length - 1);
@@ -602,8 +611,8 @@ static int full_download(active_job_t *job, const char *ready) {
     // One full request is safe even without a validator. Its actual size becomes
     // authoritative if the metadata probe was unknown or changed in the meantime.
     char server_sha256[65] = {0};
-    int result = net_download_file_checked(job->record.effective_url, job->record.etag,
-        job->record.total_size, job->record.expected_sha256, output, transfer_progress, job, server_sha256, &net_error);
+    int result = net_download_file_checked_cancelable(job->record.effective_url, job->record.etag,
+        job->record.total_size, job->record.expected_sha256, output, transfer_progress, job_canceled, job, server_sha256, &net_error);
     if (result != 0) network_failure(job, &net_error);
     if (result == 0 && file_sync(output, &file_error) != 0) { result = -1; job_failure(job, file_error.message); }
     if (fclose(output) != 0) { result = -1; job_failure(job, "Unable to close downloaded file."); }
@@ -729,7 +738,7 @@ static int prepare_job(active_job_t *job) {
     net_resource_info_t info = {0};
     net_error_t net_error = {0};
     const char *source = job->record.recovery != DB_RECOVERY_NONE ? job->record.candidate_url : job->record.url;
-    if (source == NULL || net_get_resource_info(source, &info, &net_error) != 0) {
+    if (source == NULL || net_get_resource_info_cancelable(source, &info, job_canceled, job, &net_error) != 0) {
         job_failure(job, net_error.message); return -1;
     }
     int parallel = info.file.size > 0 && info.file.supports_ranges && info.etag[0] == '"';
@@ -852,7 +861,7 @@ static void coordinate_download(void *argument) {
             memcpy(job->record.actual_sha256, digest, 65);
             if (*job->record.expected_sha256 && strcmp(digest, job->record.expected_sha256)) {
                 net_resource_info_t current = {0}; net_error_t detail = {0};
-                int probed = net_get_resource_info(job->record.url, &current, &detail) == 0;
+                int probed = net_get_resource_info_cancelable(job->record.url, &current, job_canceled, job, &detail) == 0;
                 job_attention(job, DB_ISSUE_CHECKSUM_MISMATCH, job->record.url, probed ? &current : NULL,
                     "SHA-256 mismatch. The downloaded file has not been published.");
                 net_resource_info_clear(&current); recovered = 0;
@@ -863,7 +872,7 @@ static void coordinate_download(void *argument) {
     // new version for the recovery dialog and preserve the original identity.
     if (job->identity_changed) {
         net_resource_info_t current = {0}; net_error_t detail = {0};
-        int probed = net_get_resource_info(job->record.url, &current, &detail) == 0;
+        int probed = net_get_resource_info_cancelable(job->record.url, &current, job_canceled, job, &detail) == 0;
         job_attention(job, DB_ISSUE_SOURCE_CHANGED, job->record.url, probed ? &current : NULL,
             "The file changed during transfer. Original parts are preserved.");
         net_resource_info_clear(&current); recovered = 0;
@@ -874,7 +883,9 @@ static void coordinate_download(void *argument) {
         job->progress.live_bytes = job->record.total_size;
         job->progress.phase = DOWNLOAD_PUBLISHING;
         thread_sync_unlock(job->state);
-        outcome = publish(job, ready) == 0 ? 0 : -1;
+        // Publication claims its boundary through the same FIFO as cancel.
+        // A successful cancel cannot race a coordinator into creating a file.
+        outcome = event(job, EVENT_PUBLISH_BEGIN, 0, 0) == 0 && publish(job, ready) == 0 ? 0 : -1;
     }
     else {
         thread_sync_lock(job->state);
@@ -1032,6 +1043,7 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
         thread_sync_lock(job->state);
         copy.progress[copy.progress_count] = job->progress;
         copy.progress[copy.progress_count].pause_requested = job->paused && !job->resume_requested;
+        copy.progress[copy.progress_count].cancel_requested = job->canceled;
         thread_sync_unlock(job->state);
         copy.progress[copy.progress_count++].sample_ms = clock_ms(context);
     }
@@ -1049,6 +1061,18 @@ static int snapshot(downloader_t *context, downloader_snapshot_t *output, char *
 
 static int handle_event(downloader_t *context, message_t *message) {
     active_job_t *job = message->job;
+    if (job_canceled(job)) {
+        if (message->kind != EVENT_FINISHED) {
+            snprintf(message->error, 256, "Download canceled by the user.");
+            return -1;
+        }
+        message->outcome = 3;
+    }
+    if (message->kind == EVENT_PUBLISH_BEGIN) {
+        if (*context->fatal) { snprintf(message->error, 256, "%s", context->fatal); return -1; }
+        thread_sync_lock(job->state); job->publishing = 1; thread_sync_unlock(job->state);
+        return 0;
+    }
     db_record_t record = {0};
     if (copy_for_id(context, job->record.id, &record, message->error) != 0) {
         storage_failure(context, message->error);
@@ -1105,7 +1129,7 @@ static int handle_event(downloader_t *context, message_t *message) {
         }
     } else {
         record.status = message->outcome == 0 ? DB_COMPLETED : message->outcome == 1 ? DB_PAUSED :
-                        message->outcome == 2 ? DB_NEEDS_ATTENTION : DB_FAILED;
+                        message->outcome == 2 ? DB_NEEDS_ATTENTION : message->outcome == 3 ? DB_CANCELED : DB_FAILED;
         if (message->outcome == 2) {
             net_resource_info_t candidate = {.file = {job->record.candidate_size, job->record.candidate_ranges},
                 .effective_url = (char *)text_or_empty(job->record.candidate_effective_url),
@@ -1118,7 +1142,7 @@ static int handle_event(downloader_t *context, message_t *message) {
         memcpy(record.actual_sha256, job->record.actual_sha256, 65);
         free(record.error);
         thread_sync_lock(job->state);
-        record.error = file_string_copy(message->outcome == 0 ? "" : message->outcome == 1 ?
+        record.error = file_string_copy(message->outcome == 3 ? "Canceled by the user. History and completed checkpoints kept." : message->outcome == 0 ? "" : message->outcome == 1 ?
                                       "Paused at a checkpoint boundary." : job->failure);
         thread_sync_unlock(job->state);
         if (message->outcome == 0) {
@@ -1260,6 +1284,11 @@ static int update_settings(downloader_t *context, const settings_t *settings, ch
 // The displayed issue revision is an optimistic concurrency check: a delayed
 // dialog must not authorize restarting a different source version.
 static int resolve_issue(downloader_t *context, const downloader_recovery_request_t *request, char *error) {
+    for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++)
+        if (context->active[i] && context->active[i]->record.id == request->id) {
+            snprintf(error, 256, "This download is still stopping. Review recovery after it finishes.");
+            return -1;
+        }
     db_record_t record = {0};
     int result = copy_for_id(context, request->id, &record, error);
     if (result != 0) return result;
@@ -1298,6 +1327,40 @@ static int resolve_issue(downloader_t *context, const downloader_recovery_reques
         }
     } else { snprintf(error, 256, "Unknown recovery choice."); result = -1; }
     if (result == 0) result = save_record(context, &record, error);
+    db_record_clear(&record);
+    return result;
+}
+
+static int cancel_download(downloader_t *context, message_t *message) {
+    db_record_t record = {0};
+    if (copy_for_id(context, message->id, &record, message->error)) return -1;
+    active_job_t *job = NULL;
+    for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++)
+        if (context->active[i] && context->active[i]->record.id == record.id) job = context->active[i];
+    int result = 0;
+    if (record.status == DB_CANCELED) { db_record_clear(&record); return 0; }
+    if ((record.status != DB_ONGOING && record.status != DB_QUEUED && record.status != DB_PAUSED) ||
+        record.browser_handoff == DB_BROWSER_PREPARED || record.browser_handoff == DB_BROWSER_ABORTED) {
+        snprintf(message->error, 256, "Select a running, queued, or paused download to cancel."); result = -1;
+    } else if (job && job->publishing) {
+        snprintf(message->error, 256, "This download is already publishing its finished file and can no longer be canceled."); result = -1;
+    } else {
+        record.status = DB_CANCELED;
+        free(record.error);
+        record.error = file_string_copy("Canceled by the user. History and completed checkpoints kept.");
+        if (!record.error) { snprintf(message->error, 256, "Unable to copy cancellation state."); result = -1; }
+        else result = save_record(context, &record, message->error);
+        if (!result) {
+            if (job) {
+                thread_sync_lock(job->state);
+                job->canceled = 1; job->resume_requested = 0;
+                thread_sync_unlock(job->state);
+            }
+            forget_run(context, record.id);
+            context->run_failed = 1;
+            disable_on_complete_action(context, "On-complete action disabled because a download was canceled.");
+        }
+    }
     db_record_clear(&record);
     return result;
 }
@@ -1521,6 +1584,8 @@ static void scheduler_loop(void *argument) {
             message->result = start_queue(context, message->error);
         } else if (message->kind == COMMAND_TOGGLE_PAUSE) {
             message->result = toggle_pause(context, message);
+        } else if (message->kind == COMMAND_CANCEL) {
+            message->result = cancel_download(context, message);
         } else if (message->kind == COMMAND_RESOLVE) {
             disable_on_complete_action(context, "On-complete action disabled because a recovery decision was submitted.");
             message->result = resolve_issue(context, message->recovery_request, message->error);
@@ -1529,11 +1594,17 @@ static void scheduler_loop(void *argument) {
             db_record_t record = {0};
             message->result = copy_for_id(context, message->id, &record, message->error);
             if (message->result == 0) {
-                if (record.issue != DB_ISSUE_NONE || record.status == DB_NEEDS_ATTENTION || record.status == DB_CANCELED) {
+                int stopping = 0;
+                for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++)
+                    if (context->active[i] && context->active[i]->record.id == record.id) stopping = 1;
+                if (stopping) {
+                    snprintf(message->error, 256, "This download is still stopping. Retry after it finishes.");
+                    message->result = -1;
+                } else if (record.issue != DB_ISSUE_NONE || record.status == DB_NEEDS_ATTENTION) {
                     snprintf(message->error, 256, "Resolve the saved file-change warning before resuming this job.");
                     message->result = -1;
-                } else if (record.status != DB_FAILED && record.status != DB_PAUSED) {
-                    snprintf(message->error, 256, "Only failed or paused downloads can be resumed.");
+                } else if (record.status != DB_FAILED && record.status != DB_PAUSED && record.status != DB_CANCELED) {
+                    snprintf(message->error, 256, "Only failed, paused, or canceled downloads can be resumed.");
                     message->result = -1;
                 } else {
                     uint64_t unused;
@@ -1742,6 +1813,12 @@ int downloader_toggle_pause(downloader_t *context, uint64_t id, int *paused, dow
     if (send_message(context, &message) != 0) return fail(error, message.error);
     *paused = message.paused;
     return 0;
+}
+
+int downloader_cancel(downloader_t *context, uint64_t id, downloader_error_t *error) {
+    if (context == NULL || !id) return fail(error, "A context and positive download ID are required.");
+    message_t message = {0}; message.kind = COMMAND_CANCEL; message.id = id;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
 }
 
 int downloader_start_queue(downloader_t *context, downloader_error_t *error) {

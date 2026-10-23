@@ -226,6 +226,30 @@ static void test_parallel_chunks(const char *base) {
     CHECK(fclose(assembled) == 0);
 }
 
+static int cancel_request(void *argument) {
+    int *calls = argument;
+    (*calls)++;
+    return 1;
+}
+
+static void test_cancellation(const char *base) {
+    char url[256]; make_url(url, sizeof(url), base, "/file");
+    net_error_t error = {0}; net_resource_info_t info = {0};
+    int calls = 0;
+    CHECK(net_get_resource_info_cancelable(url, &info, cancel_request, &calls, &error) == -1);
+    CHECK(error.kind == NET_ERROR_CANCELED && calls > 0 && !info.effective_url);
+    FILE *output = temporary_file();
+    CHECK(net_download_range_guarded_cancelable(url, "\"v1\"", 8192, 0, 99,
+        output, NULL, cancel_request, &calls, &error) == -1);
+    CHECK(error.kind == NET_ERROR_CANCELED && ftell(output) == 0);
+    CHECK(net_download_file_checked_cancelable(url, NULL, -1, NULL, output,
+        NULL, cancel_request, &calls, NULL, &error) == -1);
+    CHECK(error.kind == NET_ERROR_CANCELED && ftell(output) == 0);
+    CHECK(fclose(output) == 0);
+    CHECK(net_get_resource_info(url, &info, &error) == 0 && error.kind == NET_ERROR_OTHER);
+    net_resource_info_clear(&info);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     net_error_t error;
@@ -234,6 +258,7 @@ int main(int argc, char **argv) {
     CHECK(net_init(&error) == 0);
     CHECK(net_init(&error) == 0);
     test_invalid_arguments(argv[1]);
+    test_cancellation(argv[1]);
     test_metadata(argv[1]);
     test_full_downloads(argv[1]);
     test_ranges(argv[1]);

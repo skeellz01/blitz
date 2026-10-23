@@ -46,6 +46,7 @@ typedef struct {
     int64_t received;
     net_progress_fn progress;
     void *progress_argument;
+    net_cancel_fn cancel;
     response_t response;
     int probe_stopped;
     int capture_url;
@@ -452,6 +453,13 @@ void net_cleanup(void) {
     }
 }
 
+static int request_canceled(void *argument, curl_off_t total, curl_off_t received,
+                            curl_off_t upload_total, curl_off_t uploaded) {
+    (void)total; (void)received; (void)upload_total; (void)uploaded;
+    request_t *request = argument;
+    return request->cancel && request->cancel(request->progress_argument);
+}
+
 static int perform_request(const char *url, request_t *request, net_error_t *error) {
     clear_error(error);
     if (!net_initialized) {
@@ -508,6 +516,11 @@ static int perform_request(const char *url, request_t *request, net_error_t *err
     SET_OPTION(CURLOPT_HEADERDATA, request);
     SET_OPTION(CURLOPT_WRITEFUNCTION, write_body);
     SET_OPTION(CURLOPT_WRITEDATA, request);
+    if (request->cancel) {
+        SET_OPTION(CURLOPT_NOPROGRESS, 0L);
+        SET_OPTION(CURLOPT_XFERINFOFUNCTION, request_canceled);
+        SET_OPTION(CURLOPT_XFERINFODATA, request);
+    }
     if (request->kind == NET_PROBE) {
         headers = curl_slist_append(NULL, "Want-Repr-Digest: sha-256=10");
         if (headers == NULL) { result = CURLE_OUT_OF_MEMORY; goto complete; }
@@ -554,6 +567,11 @@ complete:
 #undef SET_OPTION
     curl_easy_cleanup(handle);
     curl_slist_free_all(headers);
+    if (result == CURLE_ABORTED_BY_CALLBACK && request->cancel) {
+        int rc = report_error(error, request->response.status, "Download canceled by the user.");
+        if (error) error->kind = NET_ERROR_CANCELED;
+        return rc;
+    }
     // A deliberate metadata-only abort uses curl's write-error path. Do not
     // mistake any other callback failure for a successful probe.
     if (request->probe_stopped && result == CURLE_WRITE_ERROR &&
@@ -651,10 +669,16 @@ void net_resource_info_clear(net_resource_info_t *info) {
 }
 
 int net_get_resource_info(const char *url, net_resource_info_t *info, net_error_t *error) {
+    return net_get_resource_info_cancelable(url, info, NULL, NULL, error);
+}
+
+int net_get_resource_info_cancelable(const char *url, net_resource_info_t *info,
+    net_cancel_fn cancel, void *argument, net_error_t *error) {
     if (info == NULL) return report_error(error, 0, "A resource metadata output is required.");
     request_t request = {0};
     request.kind = NET_PROBE;
     request.capture_url = 1;
+    request.cancel = cancel; request.progress_argument = argument;
     int result = perform_request(url, &request, error);
     if (result == 0 && request.response.etag == NULL) {
         request.response.etag = calloc(1, 1);
@@ -684,6 +708,13 @@ int net_download_range_guarded(const char *effective_url, const char *etag,
 int net_download_range_guarded_progress(const char *effective_url, const char *etag,
     int64_t total_size, int64_t start, int64_t end, FILE *output,
     net_progress_fn progress, void *argument, net_error_t *error) {
+    return net_download_range_guarded_cancelable(effective_url, etag, total_size, start, end,
+        output, progress, NULL, argument, error);
+}
+
+int net_download_range_guarded_cancelable(const char *effective_url, const char *etag,
+    int64_t total_size, int64_t start, int64_t end, FILE *output,
+    net_progress_fn progress, net_cancel_fn cancel, void *argument, net_error_t *error) {
     size_t length = etag != NULL ? strlen(etag) : 0;
     if (length < 2 || etag[0] != '"' || etag[length - 1] != '"' ||
         total_size <= 0 || start < 0 || end < start || end >= total_size) {
@@ -704,6 +735,7 @@ int net_download_range_guarded_progress(const char *effective_url, const char *e
     request.expected_total = total_size;
     request.progress = progress;
     request.progress_argument = argument;
+    request.cancel = cancel;
     int result = perform_request(effective_url, &request, error);
     free(request.response.etag);
     return result;
@@ -711,6 +743,13 @@ int net_download_range_guarded_progress(const char *effective_url, const char *e
 
 int net_download_file_checked(const char *effective_url, const char *etag, int64_t size,
     const char *sha256, FILE *output, net_progress_fn progress, void *argument,
+    char server_sha256[65], net_error_t *error) {
+    return net_download_file_checked_cancelable(effective_url, etag, size, sha256,
+        output, progress, NULL, argument, server_sha256, error);
+}
+
+int net_download_file_checked_cancelable(const char *effective_url, const char *etag, int64_t size,
+    const char *sha256, FILE *output, net_progress_fn progress, net_cancel_fn cancel, void *argument,
     char server_sha256[65], net_error_t *error) {
     size_t length = etag != NULL ? strlen(etag) : 0;
     if (size < -1 || (sha256 != NULL && *sha256 && !hash_sha256_valid(sha256)))
@@ -728,6 +767,7 @@ int net_download_file_checked(const char *effective_url, const char *etag, int64
     request.expected_etag = etag != NULL && *etag ? etag : NULL;
     request.expected_sha256 = sha256;
     request.progress = progress; request.progress_argument = argument;
+    request.cancel = cancel;
     int result = perform_request(effective_url, &request, error);
     if (result == 0 && server_sha256 != NULL) memcpy(server_sha256, request.response.sha256, 65);
     free(request.response.etag);

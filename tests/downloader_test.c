@@ -1365,10 +1365,98 @@ static void test_toggle_pause(const char *base, const char *root) {
     free(directory); clear_fake(&fake);
 }
 
+static downloader_snapshot_t wait_canceled(downloader_t *context, uint64_t id) {
+    uint64_t deadline = actions_monotonic_ms() + 5000;
+    do {
+        downloader_snapshot_t state = history(context);
+        const db_record_t *record = NULL;
+        for (size_t i = 0; i < state.count; i++) if (state.records[i].id == id) record = &state.records[i];
+        CHECK(record && !*state.error);
+        if (record->status == DB_CANCELED && !state.active) return state;
+        downloader_snapshot_clear(&state);
+        pause_briefly();
+    } while (actions_monotonic_ms() < deadline);
+    CHECK(0 && "Cancellation did not abort the held requests promptly");
+    return (downloader_snapshot_t){0};
+}
+
+static void test_cancel(const char *base, const char *root) {
+    char *directory = file_join(root, "cancel-downloads");
+    fake_actions_t fake; init_fake(&fake, root);
+    downloader_t *context = open_fake(root, directory, &fake);
+    preferences(context, directory, SETTINGS_ACTION_SHUTDOWN);
+    uint64_t older = enqueue(context, base, "/normal/older-cancel.bin");
+    uint64_t queued = enqueue(context, base, "/normal/cancel-queued.bin");
+    uint64_t paused_id = enqueue(context, base, "/normal/cancel-paused.bin");
+    CHECK(downloader_enable_on_complete_action(context, NULL) == 0);
+    CHECK(downloader_cancel(context, queued, NULL) == 0);
+    int paused = 0;
+    CHECK(downloader_toggle_pause(context, paused_id, &paused, NULL) == 0 && paused);
+    CHECK(downloader_cancel(context, paused_id, NULL) == 0);
+    CHECK(downloader_cancel(context, queued, NULL) == 0);
+    CHECK(downloader_cancel(context, UINT64_MAX, NULL) == -1);
+    CHECK(downloader_cancel(context, 0, NULL) == -1);
+    uint64_t active = enqueue(context, base, "/pause/cancel-parts.bin");
+    CHECK(downloader_toggle_pause(context, active, &paused, NULL) == 0 && paused);
+    CHECK(downloader_toggle_pause(context, active, &paused, NULL) == 0 && !paused);
+    wait_held(base, 10);
+    downloader_snapshot_t state = history(context);
+    CHECK(state.records[3].completed_bytes > 0);
+    int64_t completed = state.records[3].completed_bytes;
+    uint64_t generation = state.records[3].generation;
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_toggle_pause(context, active, &paused, NULL) == 0 && paused);
+    CHECK(downloader_toggle_pause(context, active, &paused, NULL) == 0 && !paused);
+    CHECK(downloader_cancel(context, active, NULL) == 0);
+    state = wait_canceled(context, active);
+    CHECK(state.records[3].completed_bytes == completed && !state.queue_running);
+    CHECK(state.records[0].id == older && state.records[0].status == DB_QUEUED);
+    CHECK(state.enabled_action == SETTINGS_ACTION_NONE && state.countdown_ms == -1);
+    CHECK(file_exists(state.records[3].destination, NULL) == 0);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/release/pause/cancel-parts.bin"); wait_held(base, 0);
+    CHECK(downloader_close(context, NULL) == 0);
+    context = open_fake(root, directory, &fake);
+    state = history(context);
+    CHECK(state.records[3].status == DB_CANCELED && state.records[3].generation == generation);
+    CHECK(state.records[3].completed_bytes == completed && !state.active);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_toggle_pause(context, active, &paused, NULL) == -1);
+    CHECK(downloader_start_queue(context, NULL) == 0);
+    state = wait_terminal(context, 4);
+    CHECK(state.records[3].status == DB_CANCELED);
+    downloader_snapshot_clear(&state);
+    CHECK(resume_download(context, active, NULL) == 0);
+    state = wait_job(context, active, DB_COMPLETED);
+    CHECK(state.records[3].generation == generation);
+    check_output(&state.records[3], 1, DATA_SIZE);
+    downloader_snapshot_clear(&state);
+    CHECK(downloader_cancel(context, active, NULL) == -1);
+    // Idle full-file and metadata requests must abort without the test server
+    // releasing them. Canceled work never publishes or runs completion actions.
+    uint64_t full = enqueue(context, base, "/ignore/cancel-full.bin");
+    wait_held(base, 1);
+    CHECK(downloader_cancel(context, full, NULL) == 0);
+    state = wait_canceled(context, full);
+    CHECK(file_exists(state.records[4].destination, NULL) == 0);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/release/ignore/cancel-full.bin"); wait_held(base, 0);
+    uint64_t probe = enqueue(context, base, "/cancel-probe/hold.bin");
+    wait_held(base, 1);
+    CHECK(downloader_cancel(context, probe, NULL) == 0);
+    state = wait_canceled(context, probe);
+    CHECK(state.records[5].status == DB_CANCELED && file_exists(state.records[5].destination, NULL) == 0);
+    downloader_snapshot_clear(&state);
+    action(base, "/control/release/cancel-probe/hold.bin");
+    CHECK(action_count(&fake) == 0 && downloader_close(context, NULL) == 0);
+    free(directory); clear_fake(&fake);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     const char *mode = argv[1], *base = argv[2], *root = argv[3];
-    if (strcmp(mode, "toggle-pause") == 0) test_toggle_pause(base, root);
+    if (strcmp(mode, "cancel") == 0) test_cancel(base, root);
+    else if (strcmp(mode, "toggle-pause") == 0) test_toggle_pause(base, root);
     else if (strcmp(mode, "prepare-recovery") == 0) create_paused(base, root, "/pause/ui-source.bin");
     else if (strcmp(mode, "range-unavailable") == 0) test_range_unavailable(base, root);
     else if (strcmp(mode, "restart-filename") == 0) test_restart_filename(base, root);

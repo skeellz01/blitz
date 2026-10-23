@@ -11,12 +11,14 @@ struct blitz_client {
     char *local_directory;
     char *override;
     int supports_pause;
+    int supports_cancel;
     uint64_t cursor;
 };
 static int standalone;
 void client_set_standalone(int value) { standalone = value; }
 int client_is_remote(const blitz_client_t *c) { return c && c->directory; }
 int client_supports_pause(const blitz_client_t *c) { return c && (c->local || c->supports_pause); }
+int client_supports_cancel(const blitz_client_t *c) { return c && (c->local || c->supports_cancel); }
 const char *client_data_directory(const blitz_client_t *c) { return c->directory ? c->directory : c->local_directory; }
 static int fail(downloader_error_t *e, const char *s) {
     if (e)
@@ -30,10 +32,13 @@ static int greeting(blitz_client_t *c, downloader_error_t *e) {
         return -1;
     int rc = bj_read_u64(r, "notice_cursor", &c->cursor);
     c->supports_pause = 0;
+    c->supports_cancel = 0;
     const cJSON *operation;
-    cJSON_ArrayForEach(operation, cJSON_GetObjectItemCaseSensitive(r, "operations"))
+    cJSON_ArrayForEach(operation, cJSON_GetObjectItemCaseSensitive(r, "operations")) {
         if (cJSON_IsString(operation) && !strcmp(operation->valuestring, "toggle_pause"))
             c->supports_pause = 1;
+        if (cJSON_IsString(operation) && !strcmp(operation->valuestring, "cancel")) c->supports_cancel = 1;
+    }
     cJSON_Delete(r);
     return rc ? fail(e, "Invalid service greeting.") : 0;
 }
@@ -112,7 +117,7 @@ int client_restart_service(blitz_client_t *c, downloader_error_t *e) {
     c->directory = dir;
     if (greeting(c, e))
         return -1;
-    return c->supports_pause ? 0 : fail(e, "Replacement service still lacks pause support. Check the executable path.");
+    return c->supports_pause && c->supports_cancel ? 0 : fail(e, "Replacement service still lacks current download controls. Check the executable path.");
 }
 static cJSON *call(blitz_client_t *c, cJSON *j, downloader_error_t *e) {
     cJSON *r = blitz_rpc(c->directory, j, e);
@@ -213,6 +218,17 @@ int client_toggle_pause(blitz_client_t *c, uint64_t id, int *paused, downloader_
         *paused = cJSON_IsTrue(value);
     cJSON_Delete(r);
     return valid ? 0 : fail(e, "Invalid service pause state.");
+}
+
+int client_cancel(blitz_client_t *c, uint64_t id, downloader_error_t *e) {
+    if (c->local) return downloader_cancel(c->local, id, e);
+    if (!c->supports_cancel) return fail(e, "This background service needs updating. Choose Restart service to enable download cancellation.");
+    cJSON *j = blitz_request("cancel");
+    bj_u64(j, "job_id", id);
+    cJSON *r = call(c, j, e);
+    if (!r) return -1;
+    cJSON_Delete(r);
+    return 0;
 }
 
 int client_resolve_issue(blitz_client_t *c, const downloader_recovery_request_t *v, downloader_error_t *e) {

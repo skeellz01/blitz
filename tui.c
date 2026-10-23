@@ -196,7 +196,7 @@ static uint32_t status_color(db_status_t status) {
 
 static const char *status_label(ui_t *u, const db_record_t *r) {
     const downloader_progress_t *p = progress(u, r->id);
-    return p ? (p->pause_requested ? "Pausing" : phases[p->phase]) : r->status == DB_QUEUED ? "Queued" : r->status == DB_PAUSED ? "Paused" :
+    return p ? (p->cancel_requested ? "Canceling" : p->pause_requested ? "Pausing" : phases[p->phase]) : r->status == DB_QUEUED ? "Queued" : r->status == DB_PAUSED ? "Paused" :
            r->status == DB_COMPLETED ? "Completed" : r->status == DB_FAILED ? "Failed" : r->status == DB_NEEDS_ATTENTION ? "Needs attention" :
            r->status == DB_CANCELED ? "Canceled" : "Checking";
 }
@@ -651,7 +651,7 @@ static void draw_modal(ui_t *u) {
         button(u, p, 16, 25, "Open browser", u->focus == 2, UI_BUTTON_BASE + 2);
         button(u, p, 16, 45, "Close", u->focus == 3, UI_BUTTON_BASE + 3);
     } else if (u->dialog == D_SERVICE) {
-        text(u, p, 3, 3, w - 6, AMBER, PANEL, "Update the background service to enable Space pause / resume.");
+        text(u, p, 3, 3, w - 6, AMBER, PANEL, "Update the background service to enable current download controls.");
         text(u, p, 5, 3, w - 6, WHITE, PANEL, "Current requests finish and checkpoints are saved before restarting.");
         text(u, p, 6, 3, w - 6, MUTED, PANEL, "Active downloads stay paused. Other attached clients may disconnect.");
         text(u, p, 7, 3, w - 6, MUTED, PANEL, "After restarting, press Space on a download to resume it.");
@@ -660,7 +660,7 @@ static void draw_modal(ui_t *u) {
     } else if (u->dialog == D_HELP) {
         const char *lines[] = {
             "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open / close details",
-            "ACTIONS", "Space  Pause / resume    r  Retry / resume", "n  Add URL    s  Start queue    ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
+            "ACTIONS", "Space  Pause / resume    x  Cancel    r  Retry / resume", "n  Add URL    s  Start queue    ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
             "c  Clear completed   b  Browser setup   q  Quit   Esc Close", "Mouse: click filters, downloads and buttons; wheel scrolls.",
             "FORMS", "Tab selects fields/buttons. Enter activates. Esc discards.",
             "In the URL field, Enter queues; Ctrl-S adds and starts.", "Global shortcuts stay out of your typed URLs and paths."};
@@ -753,8 +753,8 @@ static int draw(ui_t *u) {
     db_record_t *current = selected(u);
     const downloader_progress_t *current_progress = current ? progress(u, current->id) : NULL;
     const char *pause_shortcut = current && (current->status == DB_PAUSED || (current_progress && current_progress->pause_requested)) ? "Space Resume" : "Space Pause";
-    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "c Clear", u->cols < 110 ? ", Set" : ", Settings", "b Browser", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
-    const uint32_t keys[] = {'n','s',' ','c',',','b','a',NCKEY_F08,'?','q'};
+    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "x Cancel", "c Clear", u->cols < 110 ? ", Set" : ", Settings", "b Browser", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
+    const uint32_t keys[] = {'n','s',' ','x','c',',','b','a',NCKEY_F08,'?','q'};
     x = 3;
     int shortcut_row = u->rows - 2;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -973,6 +973,17 @@ static int handle_input(ui_t *u, ncinput *in) {
         }
     }
     else if (key == 'n') return open_dialog(u, D_ADD);
+    else if (key == 'x') {
+        if (in->evtype == NCTYPE_REPEAT) return 0;
+        db_record_t *r = selected(u);
+        if (!r) notify_ui(u, "Select a running, queued, or paused download to cancel.", AMBER);
+        else if (!client_supports_cancel(u->context)) return open_dialog(u, D_SERVICE);
+        else {
+            downloader_error_t e = {0};
+            action_result(u, client_cancel(u->context, r->id, &e), &e,
+                "Download canceled. Transfers are stopping; history and completed checkpoints kept. Press r to retry.");
+        }
+    }
     else if (key == ',') return open_dialog(u, D_SETTINGS);
     else if (key == 'b') return open_dialog(u, D_BROWSER);
     else if (key == '?') return open_dialog(u, D_HELP);
@@ -992,7 +1003,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     } else if (key == 'r') {
         db_record_t *r = selected(u);
         if (r && r->issue != DB_ISSUE_NONE) return open_dialog(u, D_RECOVERY);
-        if (!r || (r->status != DB_PAUSED && r->status != DB_FAILED)) notify_ui(u, "Select a paused or failed download to retry / resume.", AMBER);
+        if (!r || (r->status != DB_PAUSED && r->status != DB_FAILED && r->status != DB_CANCELED)) notify_ui(u, "Select a paused, failed, or canceled download to retry / resume.", AMBER);
         else {
             downloader_error_t e = {0}; action_result(u, client_resume(u->context, r->id, &e), &e, "Download requeued. Press s if the queue is stopped.");
         }

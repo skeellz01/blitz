@@ -206,6 +206,7 @@ cJSON *bj_snapshot(const downloader_snapshot_t *s) {
         U(attempt) U(sample_ms) U(phase) U(workers)
 #undef U
         cJSON_AddBoolToObject(v, "pause_requested", p->pause_requested);
+        cJSON_AddBoolToObject(v, "cancel_requested", p->cancel_requested);
         bj_i64(v, "live_bytes", p->live_bytes);
         bj_i64(v, "received_bytes", p->received_bytes);
         cJSON_AddItemToArray(progress, v);
@@ -240,6 +241,7 @@ int bj_read_snapshot(const cJSON *j, downloader_snapshot_t *s) {
         // Older services omit this optional telemetry field; their snapshots
         // remain readable even though they cannot accept the new toggle command.
         p->pause_requested = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v, "pause_requested"));
+        p->cancel_requested = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v, "cancel_requested"));
 #define U(f)                                                                                                 \
     if (bj_read_u64(v, #f, &u))                                                                              \
         goto bad;                                                                                            \

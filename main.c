@@ -359,7 +359,7 @@ static int run(int argc, char **argv) {
             break;
         }
         printf("\nActive: %zu/3 | Queue: %s\n", history.active, history.queue_running ? "running" : "stopped");
-        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\n9. Restart service\nb. Browser integration\nc. Clear completed entries (keep files)");
+        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\n9. Restart service\nb. Browser integration\nc. Clear completed entries (keep files)\nx. Cancel download by ID (keep checkpoints)");
         char *choice = NULL;
         int read = read_line("Choice: ", &choice);
         if (read <= 0) {
@@ -427,11 +427,25 @@ static int run(int argc, char **argv) {
             else puts("On-complete action disabled.");
         } else if (strcmp(choice, "9") == 0) read = restart_service_menu(context);
         else if (strcmp(choice, "b") == 0) read = browser_menu(context);
-        else if (strcmp(choice, "c") == 0) {
+        else if (strcmp(choice, "x") == 0) {
+            if (!client_supports_cancel(context)) {
+                puts("The background service needs updating for cancellation. Choose 9. Restart service.");
+            } else {
+                char *text = NULL;
+                read = read_line("Download ID to cancel: ", &text);
+                if (read > 0) {
+                    uint64_t id;
+                    if (parse_id(text, &id)) puts("Enter a positive numeric ID.");
+                    else if (client_cancel(context, id, &error)) fprintf(stderr, "%s\n", error.message);
+                    else puts("Download canceled. Transfers are stopping; history and completed checkpoints kept. Use Retry/resume to retry.");
+                }
+                free(text);
+            }
+        } else if (strcmp(choice, "c") == 0) {
             size_t cleared = 0;
             if (client_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else printf("Cleared %zu completed entries. Files kept. On-complete action disabled.\n", cleared);
-        } else puts("Choose a menu number from 1 to 9, b for browser integration, or c to clear the queue list.");
+        } else puts("Choose a menu number from 1 to 9, b for browser integration, c to clear completed, or x to cancel a download.");
         free(choice);
         downloader_snapshot_clear(&history);
         if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }
