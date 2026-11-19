@@ -22,6 +22,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: python -m pip install 'cmake>=4.2' ninja
       - if: runner.os == 'Linux'
         run: |
@@ -52,7 +55,17 @@ jobs:
               Copy-Item $notice "stage/share/blitz/licenses/vcpkg-$($_.Name).txt"
             }
           }
+      - shell: bash
+        run: |
+          npm install --prefix smoke-tools --no-save playwright@1.65.1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            node smoke-tools/node_modules/playwright/cli.js install --with-deps --no-shell chromium
+          else
+            node smoke-tools/node_modules/playwright/cli.js install --no-shell chromium
+          fi
       - run: python tests/package_release.py ${{ matrix.platform }} build stage dist
+        env:
+          BLITZ_PLAYWRIGHT_MODULE: ${{ github.workspace }}/smoke-tools/node_modules/playwright/index.mjs
       - if: runner.os == 'Linux'
         run: cmake --build build --target browser_extension_package
       - uses: actions/upload-artifact@v4

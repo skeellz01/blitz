@@ -51,6 +51,12 @@ def main():
         setup_test = build / ("Release" if windows else "") / f"browser_setup_tests{suffix}"
         # This fixture uses fake launch and registry services.
         subprocess.run([setup_test, root / "setup", blitz], check=True, timeout=30)
+        if os.environ.get("BLITZ_PLAYWRIGHT_MODULE"):
+            extension = install / "share" / "blitz" / "browser-extension"
+            subprocess.run(
+                ["node", "tests/browser_smoke.mjs", blitz, host, extension],
+                check=True, timeout=180,
+            )
         if platform.startswith("ubuntu"):
             for binary in (blitz, host):
                 libraries = subprocess.check_output(["ldd", binary], text=True, env=env)

@@ -13,7 +13,11 @@ import {promisify} from 'node:util';
 const execute = promisify(execFile);
 const moduleName = process.env.BLITZ_PLAYWRIGHT_MODULE || 'playwright';
 const {chromium} = await import(path.isAbsolute(moduleName) ? pathToFileURL(moduleName).href : moduleName);
-const root = await mkdtemp(path.join(tmpdir(), 'blitz-chromium-'));
+const windows = process.platform === 'win32';
+if (windows && process.env.GITHUB_ACTIONS !== 'true') {
+  throw new Error('Run the Windows smoke test on a disposable GitHub Actions runner.');
+}
+const root = await mkdtemp(path.join(windows ? tmpdir() : '/tmp', 'bz-'));
 console.log(`Isolated profile root: ${root}`);
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const blitz = path.resolve(process.argv[2] || 'build/blitz'), host = path.resolve(process.argv[3] || 'build/blitz-native-host');
@@ -22,7 +26,8 @@ const home = path.join(root, 'home'), profile = path.join(root, 'profile'), data
 // A deterministic body permits byte-for-byte verification after the extension
 // cancels Chromium's copy and Blitz fetches its own transfer.
 const bytes = Buffer.alloc(1024 * 1024, 83);
-let context;
+let context, windowsConfig;
+const windowsKeys = [];
 const server = createServer((req, res) => {
   if (req.url === '/') {res.writeHead(200, {'Content-Type':'text/html'});res.end('<!doctype html><a href="/browser.zip">Download fixture</a>');return;}
   const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
@@ -49,12 +54,42 @@ try {
   const extensionManifest = JSON.parse(await readFile(path.join(extensionDirectory, 'manifest.json'), 'utf8'));
   const expectedId = createHash('sha256').update(Buffer.from(extensionManifest.key, 'base64')).digest('hex').slice(0, 32).replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
   assert.equal(id, expectedId, 'Bundled extension must keep the ID derived from its public key');
-  const defaultData = process.platform === 'darwin' ? path.join(home,'Library/Application Support/Blitz') : path.join(home,'.local/share/blitz');
   const config = {version:1,blitz_executable:blitz,data_directory:data,downloads_directory:downloads,allowed_origins:[origin]};
-  await mkdir(defaultData,{recursive:true});await writeFile(path.join(defaultData,'browser-bridge.json'),JSON.stringify(config));
   const manifest = {name:'com.blitz.downloads',description:'Isolated Blitz smoke test',path:host,type:'stdio',allowed_origins:[origin]};
-  const roots = [profile,path.join(home,'Library/Application Support/Google/ChromeForTesting'),path.join(home,'Library/Application Support/Google/Chrome'),path.join(home,'.config/google-chrome'),path.join(home,'.config/chromium')];
-  for (const base of roots) {const dir=path.join(base,'NativeMessagingHosts');await mkdir(dir,{recursive:true});await writeFile(path.join(dir,'com.blitz.downloads.json'),JSON.stringify(manifest));}
+  if (windows) {
+    const defaultData = path.join(process.env.LOCALAPPDATA, 'Blitz');
+    await mkdir(defaultData, {recursive:true});
+    const configPath = path.join(defaultData, 'browser-bridge.json');
+    await writeFile(configPath, JSON.stringify(config), {flag:'wx'});
+    windowsConfig = configPath;
+    const manifestPath = path.join(root, 'com.blitz.downloads.json');
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    for (const product of ['Google/Chrome', 'Google/ChromeForTesting', 'Chromium']) {
+      const key = ['HKCU', 'Software', ...product.split('/'), 'NativeMessagingHosts', manifest.name].join(String.fromCharCode(92));
+      const exists = await execute('reg.exe', ['query', key]).then(() => true, error => {
+        if (error.code === 1) return false;
+        throw error;
+      });
+      assert(!exists, 'A native host registration already exists in the runner account.');
+      await execute('reg.exe', ['add', key, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f']);
+      windowsKeys.push(key);
+    }
+  } else {
+    const defaultData = process.platform === 'darwin' ? path.join(home,'Library/Application Support/Blitz') : path.join(home,'.local/share/blitz');
+    await mkdir(defaultData,{recursive:true});
+    await writeFile(path.join(defaultData,'browser-bridge.json'),JSON.stringify(config));
+    const roots = [profile, ...[
+      'Library/Application Support/Google/ChromeForTesting',
+      'Library/Application Support/Google/Chrome',
+      'Library/Application Support/Chromium',
+      '.config/google-chrome-for-testing', '.config/google-chrome', '.config/chromium'
+    ].map(dir => path.join(home,dir))];
+    for (const base of roots) {
+      const dir = path.join(base,'NativeMessagingHosts');
+      await mkdir(dir,{recursive:true});
+      await writeFile(path.join(dir,'com.blitz.downloads.json'),JSON.stringify(manifest));
+    }
+  }
   const ping = await worker.evaluate(() => chrome.runtime.sendNativeMessage('com.blitz.downloads',{version:1,op:'ping'}));
   assert.equal(ping.ok,true,JSON.stringify(ping)); console.log('Native host connected.');
   const page = await context.newPage();await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -78,6 +113,7 @@ try {
   }
   assert.equal(state.handoffs[h.id].status,'completed',JSON.stringify(state));
   assert.deepEqual(await readFile(path.join(downloads,'browser.zip')),bytes);
+  await mkdir(path.join(source, 'build'), {recursive:true});
   await popup.screenshot({path:path.join(source,'build/blitz-extension-popup.png')});
   console.log(`Real Chromium smoke passed: extension ${id}; native handoff and downloaded bytes verified.`);
 } finally {
@@ -89,5 +125,7 @@ try {
   await closing;
   server.closeAllConnections();
   await new Promise(resolve=>server.close(resolve));
+  for (const key of windowsKeys) await execute('reg.exe', ['delete', key, '/f']);
+  if (windowsConfig) await rm(windowsConfig, {force:true});
   await rm(root,{recursive:true,force:true});
 }
