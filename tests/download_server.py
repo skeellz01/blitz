@@ -271,7 +271,7 @@ def test_crash(executable, root, environment):
         reader.start()
         try:
             assert ready.wait(25), "Child did not reach a durable checkpoint"
-            assert lines == [b"CHECKPOINT_READY\n"], lines
+            assert lines in ([b"CHECKPOINT_READY\n"], [b"CHECKPOINT_READY\r\n"]), lines
         finally:
             child.kill()
             child.wait(timeout=10)
