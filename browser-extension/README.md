@@ -1,6 +1,6 @@
 # Blitz browser extension
 
-Manifest V3 extension for Chrome, Chromium, Brave, and Edge, with a native host and one shared background downloader. Chrome/Chromium 120 or later is required.
+Blitz v1 targets Chromium 120 or later with guided unpacked installation, a native host, and a shared background downloader. Setup also recognizes Chrome, Brave, and Edge. These browsers are outside the verified v1 scope.
 
 ## Build and connect
 
@@ -94,7 +94,7 @@ The suite exercises actual framed native messages, startup races, shared termina
 
 An optional real-browser check is available as `node tests/browser_smoke.mjs build/blitz build/blitz-native-host`. It requires Playwright and a compatible Chromium test build; set `BLITZ_PLAYWRIGHT_MODULE` to the Playwright module and `BLITZ_CHROMIUM_EXECUTABLE` to the browser binary when they are outside the normal package/cache locations. The test uses a temporary home/profile, verifies a real native handoff and downloaded bytes, and saves `build/blitz-extension-popup.png`. This has been run successfully with Chromium on macOS; Chrome, Brave, Edge, Linux, and Windows still need their own real-browser checks.
 
-CI builds and runs tests on macOS, Linux, and Windows. Real-browser installation and download smoke checks must still be performed for each browser/OS combination before a release. Enterprise policy deployment and Snap/Flatpak browser confinement remain outside this version.
+CI builds and runs tests on macOS, Linux, and Windows. The v1 release gate is a real Chromium installation and download smoke check on each packaged OS. Enterprise policy deployment and Snap/Flatpak browser confinement remain outside this version.
 
 ### Store releases
 

@@ -272,9 +272,13 @@ static int recover_or_resume(blitz_client_t *context, uint64_t id) {
 }
 
 static int run(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts("Blitz " BLITZ_VERSION);
+        return EXIT_SUCCESS;
+    }
     downloader_config_t config = {0};
     int service_mode = 0, stop_service = 0, standalone = 0, background = 0;
-    int interface = 0; // 0 automatic, 1 TUI, 2 console.
+    int interface_mode = 0; // 0 automatic, 1 TUI, 2 console.
     // Explicit paths are also useful when running isolated integration tests.
     for (int i = 1; i < argc; i++) {
         if (i + 1 < argc && strcmp(argv[i], "--data-dir") == 0) config.data_directory = argv[++i];
@@ -283,15 +287,15 @@ static int run(int argc, char **argv) {
         else if (strcmp(argv[i], "--service") == 0) service_mode = 1;
         else if (strcmp(argv[i], "--stop-service") == 0) stop_service = 1;
         else if (strcmp(argv[i], "--standalone") == 0) standalone = 1;
-        else if (strcmp(argv[i], "--tui") == 0 && interface == 0) interface = 1;
-        else if (strcmp(argv[i], "--console") == 0 && interface == 0) interface = 2;
+        else if (strcmp(argv[i], "--tui") == 0 && interface_mode == 0) interface_mode = 1;
+        else if (strcmp(argv[i], "--console") == 0 && interface_mode == 0) interface_mode = 2;
         else {
-            fprintf(stderr, "Usage: blitz [--tui | --console | --service | --stop-service] [--standalone] [--data-dir PATH] [--downloads-dir PATH]\n");
+            fprintf(stderr, "Usage: blitz --version\n       blitz [--tui | --console | --service | --stop-service] [--standalone] [--data-dir PATH] [--downloads-dir PATH]\n");
             return EXIT_FAILURE;
         }
     }
     downloader_error_t error = {0};
-    if ((service_mode + stop_service + standalone > 1) || ((service_mode || stop_service) && interface)) {
+    if ((service_mode + stop_service + standalone > 1) || ((service_mode || stop_service) && interface_mode)) {
         fputs("Choose either an interface, service, stop-service, or standalone mode.\n", stderr); return EXIT_FAILURE;
     }
     if (background && (!service_mode || ipc_redirect_log(&config, &error))) return EXIT_FAILURE;
@@ -304,7 +308,7 @@ static int run(int argc, char **argv) {
     // mode was handled above, before the facade could try to launch another owner.
     client_set_standalone(standalone);
 #ifndef BLITZ_HAS_TUI
-    if (interface == 1) {
+    if (interface_mode == 1) {
         fputs("This build has no Notcurses TUI. Rebuild with -DBLITZ_TUI=ON.\n", stderr);
         return EXIT_FAILURE;
     }
@@ -326,10 +330,10 @@ static int run(int argc, char **argv) {
     const char *term = getenv("TERM");
     int terminal = isatty(fileno(stdin)) && isatty(fileno(stdout)) &&
                    term != NULL && *term != 0 && strcmp(term, "dumb") != 0;
-    if (interface == 1 || (interface == 0 && terminal)) {
+    if (interface_mode == 1 || (interface_mode == 0 && terminal)) {
         int result = terminal ? tui_run(context, &error) : -2;
         if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires interactive stdin/stdout and a usable TERM.");
-        if (result != -2 || interface == 1) {
+        if (result != -2 || interface_mode == 1) {
             if (result != 0) fprintf(stderr, "%s\n", error.message);
             // Start at column zero after Notcurses restores the saved cursor.
             puts(client_is_remote(context) ? "\nDetached. Downloads continue in the background." : "\nFinishing current requests and saving checkpoints...");

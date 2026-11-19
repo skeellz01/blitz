@@ -1,33 +1,24 @@
 # Blitz
 
-Blitz is a cross-platform internet downloader I'm building in C. The goal is simple: download files faster than a normal browser download.
+Blitz is a cross-platform HTTP and HTTPS downloader written in C. It splits eligible files into chunks, downloads them concurrently, and assembles them locally. A shared background service handles jobs from the terminal or the bundled Chromium extension.
 
-The idea is to split a file into chunks, download those chunks at the same time using multiple threads, then assemble them into the complete file once everything is downloaded.
+## Install Blitz v1
 
-I'm building the downloader first. A browser extension will come later so I can send downloads straight from the browser to Blitz.
+Download and extract the archive for your platform from [GitHub Releases](https://github.com/skeellz01/blitz/releases). Keep the extracted directory together so Blitz can find its native host and browser assets.
 
-## How it will work
+| Archive | Requirements | Start |
+| --- | --- | --- |
+| Windows x64 | Windows 11 x64 and Microsoft Visual C++ 2015–2022 x64 Redistributable | `bin\blitz.exe` |
+| Ubuntu x64 | Ubuntu 24.04 x64 with `libcurl4t64` and `libssl3t64` | `./bin/blitz` |
+| macOS Apple Silicon | macOS 15 or later with Homebrew `openssl@3` installed | `./bin/blitz` |
 
-1. Give Blitz a file URL.
-2. Check the file size and whether the server supports downloading parts of the file using HTTP range requests.
-3. Split the file into chunks and download them using multiple threads.
-4. Assemble the downloaded chunks into the final file.
+Run `blitz --version` to check the installed version. The desktop archives use the console interface. Build from source with Notcurses to enable the optional dashboard. See the [v1 release notes](RELEASE_NOTES.md) and [browser setup](browser-extension/README.md).
 
-The speed improvement will depend on the server and your internet connection. Multiple threads won't make the connection itself faster, but they can help when a server limits the speed of each connection.
-
-## Current progress
-
-Blitz now connects its HTTP/HTTPS helpers, thread pool, binary file helpers, and CSV database through a scheduler. A Chromium browser extension can automatically hand public downloads to a shared background service; see [browser setup](browser-extension/README.md). The Notcurses dashboard and console menu can queue downloads, show history, resume failed or paused jobs, and detach while the background service continues downloading. The dashboard adds live transfer progress, speed, ETA, keyboard/mouse navigation, and responsive detail panels.
+## Downloads
 
 There are three active download slots. Each parallel download uses up to ten workers with equal contiguous shares: a 1024 MB file gives each worker about 102.4 MB. Shares differ by at most one byte when rounding is needed. Each worker requests its share in pieces of up to 4 MiB, saving completed pieces as recovery checkpoints. Three active downloads can therefore use up to thirty transfer workers.
 
 Parallel transfers require a known size, range support, and a strong ETag so that pieces from different versions cannot be mixed. Other servers use one full-file request. Partial single-stream transfers restart from the beginning.
-
-## Planned
-
-- Add automatic retries and immediate request cancellation.
-- Validate native Windows/Linux and browser combinations; the CI matrix covers all three desktop platforms.
-- Add a browser extension to pass download links to Blitz.
 
 ## Built with
 
@@ -169,7 +160,7 @@ Blitz requests and accepts SHA-256 from the HTTP **Repr-Digest** field, includin
 
 Before publication, Blitz hashes the ready file and checks any expected server digest. A mismatch becomes **Needs attention** and prevents publication, on-complete actions, and on-complete countdowns. Without an expected server digest, the calculated SHA-256 is recorded but is not presented as independent verification of the original file. ETags remain HTTP version identifiers; they are not assumed to be cryptographic hashes.
 
-CSV history now uses schema version 2. Version-1 histories are fully validated, backed up as `downloads.csv.v1.bak`, then atomically upgraded. Invalid histories are preserved. Existing pieces without historical sidecars must first match guarded remote ranges before Blitz creates sidecars; hashing the current local data alone would not detect earlier corruption. This one-time verification can transfer the retained bytes again. Legacy ready files without a historical checksum are revalidated through the normal recovery path.
+CSV history uses schema version 3. Version 1 and 2 histories are fully validated, backed up, then atomically upgraded. Invalid histories are preserved. Existing pieces without historical sidecars must first match guarded remote ranges before Blitz creates sidecars; hashing the current local data alone would not detect earlier corruption. This one-time verification can transfer the retained bytes again. Legacy ready files without a historical checksum are revalidated through the normal recovery path.
 
 Assembly uses a bounded buffer and retains a complete ready file until final publication and the `completed` CSV update succeed. This also lets a retry recover after a crash between publication and the final history update.
 
@@ -207,7 +198,7 @@ I wanted to build my own downloader and understand what goes on behind it: makin
 
 See [browser-extension/README.md](browser-extension/README.md) for Chrome, Chromium, Brave, and Edge setup, per-user native-host registration, permissions, and recovery behavior.
 
-Press `b` in the dashboard or choose **Browser integration** in the console, select a browser, and choose **Add extension**. Blitz registers its native host without Python or administrator access. Current builds open guided local setup: enable Developer mode, choose Load unpacked, and select the bundled folder Blitz opens. Published releases can instead open the browser's store listing for installation approval. The extension popup's **Reconnect** action verifies the connection.
+Press `b` in the dashboard or choose **Browser integration** in the console, select a browser, and choose **Add extension**. Blitz registers its native host without Python or administrator access. Current builds open guided local setup: enable Developer mode, choose Load unpacked, and select the bundled folder Blitz opens. v1 uses the bundled unpacked extension. The extension popup's **Reconnect** action verifies the connection.
 
 Ordinary `blitz` startup now attaches to or starts the background service. Exiting its TUI/console detaches while downloads continue. Use `blitz --stop-service` to checkpoint and stop, or `blitz --standalone` for the original exclusive pause-on-exit lifecycle. Custom instances use the same `--data-dir` for startup, viewing, and shutdown. Do not run a standalone owner against an active service's history.
 
