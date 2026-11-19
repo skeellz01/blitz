@@ -19,7 +19,7 @@ spec.loader.exec_module(installer)
 
 class InstallerTests(unittest.TestCase):
     def test_platform_locations(self):
-        self.assertTrue(str(installer.browser_root("brave", "darwin")).endswith("BraveSoftware/Brave-Browser"))
+        self.assertTrue(installer.browser_root("brave", "darwin").as_posix().endswith("BraveSoftware/Brave-Browser"))
         self.assertTrue(str(installer.browser_root("edge", "linux")).endswith("microsoft-edge"))
         self.assertEqual(installer.registry_key("edge"), r"Software\Microsoft\Edge\NativeMessagingHosts\com.blitz.downloads")
         self.assertEqual(installer.registry_key("chrome"), r"Software\Google\Chrome\NativeMessagingHosts\com.blitz.downloads")

@@ -67,6 +67,11 @@ char* file_join(const char *directory, const char *name) {
         memcpy(path, directory, left);
         if (left != 0 && !path_separator(directory[left - 1])) path[left++] = '/';
         memcpy(path + left, name, right + 1);
+#ifdef _WIN32
+        // Extended-length paths from GetFinalPathNameByHandleW require backslashes.
+        for (char *part = path; *part; part++)
+            if (*part == '/') *part = '\\';
+#endif
     }
     return path;
 }

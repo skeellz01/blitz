@@ -40,7 +40,7 @@ def main():
         env = os.environ.copy()
         if windows:
             # Keep build-tree or vcpkg DLLs from masking an incomplete package.
-            env["PATH"] = str(Path(env["SystemRoot"]) / "System32")
+            env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
         else:
             for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
                 env.pop(key, None)
