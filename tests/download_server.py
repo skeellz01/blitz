@@ -446,7 +446,7 @@ def test_console_recovery(executable, helper, root, environment):
             send("5\n")
             assert process.wait(timeout=10) == 0
             reader.join(timeout=5)
-            with (root / "data" / "downloads.csv").open(newline="") as source:
+            with (root / "data" / "downloads.csv").open(newline="", encoding="utf-8") as source:
                 saved = next(csv.DictReader(source))
             assert saved["generation"] == "2" and saved["status"] == "completed"
             assert Path(saved["destination"]).read_bytes() == DATA[2]
