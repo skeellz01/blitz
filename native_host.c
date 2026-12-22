@@ -1,5 +1,5 @@
 // Chromium owns this short-lived adapter; the background service owns downloads.
-// Only browser handoff operations cross this boundary, never terminal power controls.
+// Only browser handoff and scoped queue operations cross this boundary, never terminal power controls.
 #include "service.h"
 #include "file.h"
 #include <stdlib.h>
@@ -115,7 +115,8 @@ static int run(int argc, char **argv) {
                 "Native bridge is not configured for this extension. Open Blitz's Browser integration and choose Add extension.");
         else if (!request || !op ||
                  (strcmp(op, "ping") && strcmp(op, "prepare") && strcmp(op, "commit") &&
-                  strcmp(op, "abort") && strcmp(op, "lookup")))
+                  strcmp(op, "abort") && strcmp(op, "lookup") && strcmp(op, "browser_queue") &&
+                  strcmp(op, "browser_pause") && strcmp(op, "browser_resume") && strcmp(op, "browser_cancel")))
             reply = failure("Unsupported native bridge operation.");
         else {
             downloader_error_t e = {0};

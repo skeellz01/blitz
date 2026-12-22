@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>Blitz — Bolt B</title>
+  <defs>
+    <linearGradient id="blue" x1="0.22" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#55adff"/>
+      <stop offset=".54" stop-color="#267cff"/>
+      <stop offset="1" stop-color="#1553fc"/>
+    </linearGradient>
+  </defs>
+  <path fill="#0e1016" d="M0 0h128v128H0z"/>
+  <path fill="url(#blue)" fill-rule="evenodd" d="M39 22H84C111 22 114 50 92 62C113 73 99 106 70 106H21Z
+    M58 39H83L59 59H81L42 94L54 70H38Z"/>
+</svg>

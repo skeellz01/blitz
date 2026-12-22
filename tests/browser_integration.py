@@ -124,6 +124,11 @@ def run(root):
             assert manual["ok"]
             held = native(config, "prepare", request_id="held-request", url=base + "/normal/held.zip")
             assert held["ok"] and held["handoff"] == "prepared"
+            page = native(config, "browser_queue", view="active", offset="0")
+            assert page["ok"] and [j["id"] for j in page["jobs"]] == [manual["job_id"]], page
+            assert page["jobs"][0]["name"] == "manual.zip" and "url" not in page["jobs"][0]
+            assert not native(config, "history")["ok"]
+            assert not native(config, "browser_cancel", job_id=held["job_id"])["ok"]
             duplicate = native(config, "prepare", request_id="held-request", url=base + "/normal/held.zip")
             assert duplicate["job_id"] == held["job_id"]
             assert not native(config, "prepare", request_id="held-request", url=base + "/normal/different.zip")["ok"]
@@ -193,14 +198,19 @@ def run(root):
             denied = subprocess.run([HOST, "chrome-extension://"+"b"*32+"/", "--config", str(config)], input=struct.pack("=I",len(b'{"version":1,"op":"ping"}'))+b'{"version":1,"op":"ping"}', capture_output=True, timeout=10)
             assert not json.loads(denied.stdout[4:])["ok"]
             selected = rpc(data, "add", url=base + "/normal/selected.zip")["job_id"]
-            assert rpc(data, "toggle_pause", job_id=selected)["paused"] is True
+            assert native(config, "browser_pause", job_id=selected)["ok"]
+            assert not native(config, "browser_pause", job_id=selected)["ok"]
             assert next(r for r in history(data)["records"] if r["id"] == selected)["status"] == "2"
-            assert rpc(data, "toggle_pause", job_id=selected)["paused"] is False
+            assert native(config, "browser_resume", job_id=selected)["ok"]
             wait(lambda: next(r for r in history(data)["records"] if r["id"] == selected)["status"] == "3", "selected job resume over IPC")
             snapshot = history(data)
             assert snapshot["queue_running"] == "0"
             assert next(r for r in snapshot["records"] if r["id"] == manual["job_id"])["status"] == "0"
             assert not rpc(data, "toggle_pause", job_id=selected)["ok"], "Completed job was restarted"
+            extra = rpc(data, "add", url=base + "/normal/extra.zip")["job_id"]
+            assert native(config, "browser_cancel", job_id=extra)["ok"]
+            jobs = native(config, "browser_queue", view="all", offset="0")["jobs"]
+            assert any(j["id"] == extra and j["status"] == "canceled" for j in jobs)
             # Console cancellation travels through the client facade and stops
             # in-flight HTTP requests without waiting for the server's gate.
             canceled = rpc(data, "add", url=base + "/gated/ipc-cancel.zip")["job_id"]

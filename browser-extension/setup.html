@@ -1,7 +1,9 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Connect Blitz</title><link rel="stylesheet" href="popup.css"></head><body class="help"><main>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Connect Blitz</title><link rel="icon" href="blitz-32.png">
+  <link rel="stylesheet" href="popup.css"></head><body class="help"><main>
+<img class="logo" src="blitz-128.png" width="64" height="64" alt="">
 <h1>Connect your browser to Blitz</h1><p>Open Blitz and press <strong>b</strong> for Browser integration, or choose Browser integration in the console menu.</p>
 <ol><li>Select this browser and choose <strong>Add extension</strong>. Blitz registers its connection automatically.</li><li>If a store page opens, approve installation there. For local setup, enable <strong>Developer mode</strong> on the extensions page, choose <strong>Load unpacked</strong>, and select the extension folder Blitz opens.</li><li>Open the Blitz popup and select <strong>Reconnect</strong>. A successful connection shows <strong>Blitz connected</strong>.</li></ol>
 <p>If Blitz says browser downloads use another queue, choose <strong>Use this queue</strong> to connect them to the current Blitz session.</p>
 <p>Blitz starts in the background when needed. Run <code>blitz</code> in a terminal to view its queue, or <code>blitz --stop-service</code> to safely stop it.</p>
-<p>Automatic capture uses public GET links. Login cookies and POST requests are not transferred. Turn off automatic capture to keep new downloads in the browser.</p>
+<p>Every connected browser profile can see filenames and control all downloads in the shared Blitz queue, even with automatic capture off.</p><p>Automatic capture uses public GET links. Login cookies and POST requests are not transferred. Turn off automatic capture to keep new downloads in the browser.</p>
 </main></body></html>

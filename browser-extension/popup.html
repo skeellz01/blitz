@@ -1,9 +1,50 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Blitz downloads</title><link rel="stylesheet" href="popup.css"></head>
-<body><header><span class="mark">↯</span><div><h1>Blitz</h1><p>Browser downloads, accelerated.</p></div></header>
-<label class="capture"><span>Automatically capture downloads</span><input id="enabled" type="checkbox" role="switch"></label>
-<div class="connection"><span id="connection" role="status">Checking Blitz…</span><button id="connect" type="button">Reconnect</button></div>
-<p id="error" role="alert" hidden></p><p class="hint">Public HTTP/HTTPS links only. Other downloads stay in your browser.</p>
-<section aria-labelledby="recent-title"><h2 id="recent-title">Recent downloads</h2><ol id="recent"></ol><p id="empty">Your captured downloads will appear here.</p></section>
-<footer>Right-click a link to choose “Download with Blitz”. <a href="setup.html" target="_blank">Setup help</a></footer>
-<script type="module" src="popup.js"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blitz downloads</title>
+  <link rel="icon" href="blitz-32.png">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <img class="logo" src="blitz-64.png" width="32" height="32" alt="">
+  <h1>Blitz</h1>
+  <span id="connection" role="status">Connecting…</span>
+  <button id="connect" title="Reconnect" aria-label="Reconnect">↻</button>
+</header>
+<main>
+  <section class="summary" aria-label="Transfer summary">
+    <div><small>Download speed</small><strong id="speed">—</strong></div>
+    <div><small>Running</small><strong id="running">—</strong></div>
+  </section>
+  <p id="error" role="alert" hidden></p>
+  <nav aria-label="Filter downloads">
+    <button value="active" aria-pressed="true">Active</button>
+    <button value="completed" aria-pressed="false">Completed</button>
+    <button value="all" aria-pressed="false">All</button>
+  </nav>
+  <div class="list">
+    <p id="empty">Checking downloads…</p>
+    <ol id="jobs" aria-label="Downloads"></ol>
+    <div id="pages" hidden><button id="prev">Previous</button><span id="range"></span><button id="next">Next</button></div>
+    <section id="journal" hidden><h2>In this browser</h2><ol id="handoffs"></ol></section>
+  </div>
+</main>
+<footer>
+  <label><input id="enabled" type="checkbox" role="switch" disabled>Auto capture</label>
+  <a href="setup.html" target="_blank">Setup help ↗</a>
+</footer>
+<template id="row">
+  <li>
+    <div class="line"><b dir="auto"></b><div class="controls">
+      <button class="toggle"></button><button class="cancel" aria-label="Cancel download" title="Cancel download">×</button>
+    </div></div>
+    <progress max="100"></progress>
+    <div class="line stats"><span class="size"></span><span class="rate"></span></div>
+    <div class="confirm" hidden>Cancel download?<button class="keep">Keep</button><button class="stop">Cancel download</button></div>
+  </li>
+</template>
+<script type="module" src="popup.js"></script>
+</body></html>

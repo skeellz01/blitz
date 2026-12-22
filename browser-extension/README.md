@@ -1,3 +1,5 @@
+<img src="blitz-128.png" alt="" width="72" height="72">
+
 # Blitz browser extension
 
 Blitz v1 targets Chromium 120 or later with guided unpacked installation, a native host, and a shared background downloader. Setup also recognizes Chrome, Brave, and Edge. These browsers are outside the verified v1 scope.
@@ -69,7 +71,9 @@ The extension pauses the browser transfer while Blitz validates and durably save
 
 The extension journals each ownership transition in local extension storage and reconciles on worker activation, browser startup, once per minute, and when reconnecting. An uncertain commit remains visible as **Waiting for Blitz confirmation**. If transfer fails after acceptance, the popup offers **Retry in browser**; fallback is explicit and the extension does not recapture it. Later terminal retries and browser retries should not be initiated simultaneously.
 
-Recent status updates are polled on reconciliation rather than streamed. Blitz owns transfer progress and finished files; the original browser entry is cancelled rather than reporting native download progress in the browser's downloads shelf. No browser-history entries or user files are deleted. Download URLs (which can include signed tokens) are stored locally in Blitz history and the extension journal, never in synchronized extension storage.
+The popup refreshes the shared queue once per second while open. All connected profiles can see filenames and control jobs from the desktop or other browsers, even with capture off. Active includes queued and paused jobs. All includes failures and cancellations. Each page shows up to 30 jobs. Pause waits for outstanding requests. Resume can wait for a slot. Confirming cancellation keeps saved checkpoints and history. Controls disappear during final publication. As in the desktop app, pause, resume and cancel disable pending completion actions.
+
+The popup estimates speed from received bytes over roughly three seconds. Unknown sizes show transferred bytes without an ETA or percentage. Queue snapshots omit URLs and local paths and stay in memory. Update both native executables and reload the extension together. Restart the service if an older version is running. Blitz owns transfer progress and finished files; the original browser entry is cancelled rather than reporting native download progress in the browser's downloads shelf. No browser-history entries or user files are deleted. Download URLs (which can include signed tokens) are stored locally in Blitz history and the extension journal, never in synchronized extension storage.
 
 ## Uninstall the bridge
 
@@ -81,7 +85,7 @@ Repeat for each registered browser and pass the same `--browser-config-dir` if o
 
 ## Protocol and tests
 
-The native host is `com.blitz.downloads`. Messages are UTF-8 JSON with a native-endian unsigned 32-bit byte length. Native messages are limited to 1 MiB; private IPC messages are limited to 16 MiB. Version 1 browser operations are `ping`, `prepare`, `lookup`, `commit`, and `abort`; terminal/service controls are unavailable through the native host. IDs and 64-bit values use decimal strings. Responses distinguish `prepared`, `committed`, and `aborted` ownership from transfer status.
+The native host is `com.blitz.downloads`. Messages are UTF-8 JSON with a native-endian unsigned 32-bit byte length. Native messages are limited to 1 MiB; private IPC messages are limited to 16 MiB. Version 1 browser operations are `ping`, `prepare`, `lookup`, `commit`, `abort`, `browser_queue`, `browser_pause`, `browser_resume`, and `browser_cancel`. The native host blocks raw history, service administration and power controls. IDs and 64-bit values use decimal strings. Responses distinguish `prepared`, `committed`, and `aborted` ownership from transfer status.
 
 Private IPC uses an owner-only Unix socket directory or a Windows named pipe with a current-user DACL and remote clients rejected. Canonical data directories identify service instances. Client notification cursors are independent; up to 512 recent notices are retained, with overflow signaled to clients. History upgrades back up version 1/2 CSVs before writing version 3; malformed or unknown histories are preserved.
 

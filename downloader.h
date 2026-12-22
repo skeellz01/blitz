@@ -95,6 +95,7 @@ int start_download(downloader_t *context, const char *url, uint64_t *out_id,
 int resume_download(downloader_t *context, uint64_t id, downloader_error_t *error);
 // Toggle the latest scheduler state, not a potentially stale UI snapshot. A
 // resumed job can run independently of the manual queue; paused reports intent.
+int downloader_set_paused(downloader_t *context, uint64_t id, int paused, downloader_error_t *error);
 int downloader_toggle_pause(downloader_t *context, uint64_t id, int *paused,
                             downloader_error_t *error);
 // Cancel queued/paused/running work and retain history and completed checkpoints.

@@ -1,6 +1,16 @@
-# Blitz v1.0.0
+# Blitz v1.1.0
 
-Blitz downloads public HTTP and HTTPS files through a shared background service. Eligible downloads use parallel ranges and retain verified checkpoints so interrupted jobs can resume. The console can queue, pause, resume, and cancel downloads.
+Manage the full Blitz queue from the browser, including downloads started in the desktop app or another connected browser.
+
+- Track live speed, progress, bytes transferred and estimated time remaining when available.
+- Pause and resume individual downloads. Cancel with inline confirmation and keep saved checkpoints.
+- Switch between Active, Completed and All in the redesigned popup. Blitz now uses the blue Bolt B icon.
+
+## Upgrading from v1.0.0
+
+Stop the old service with `blitz --stop-service` before replacing the desktop files. Install the new desktop archive and reload the updated unpacked extension. If the install location changed, use **Browser integration → Add extension** to register the new native host.
+
+Every browser profile connected to the same queue can see filenames and control downloads, even when automatic capture is off. The popup keeps live queue data in memory. Pausing, resuming or canceling disables pending completion actions, just as in the desktop app.
 
 ## Downloads
 

@@ -45,6 +45,7 @@ typedef struct message {
     int64_t bytes;
     int outcome;
     int paused;
+    int pause_intent; // 0 toggles, 1 pauses, -1 resumes.
     char *destination;
     downloader_snapshot_t *snapshot;
     settings_t *settings;
@@ -1373,6 +1374,9 @@ static int toggle_pause(downloader_t *context, message_t *message) {
         (record.status != DB_ONGOING && record.status != DB_QUEUED && record.status != DB_PAUSED)) {
         snprintf(message->error, 256, "Select an active, queued, or paused download. Use r to review failures or file-change warnings.");
         result = -1;
+    } else if (message->pause_intent && (record.status == DB_PAUSED) != (message->pause_intent < 0)) {
+        snprintf(message->error, 256, "Download state changed. Check the queue and try again.");
+        result = -1;
     } else if (record.status == DB_ONGOING) {
         active_job_t *job = NULL;
         for (size_t i = 0; i < DOWNLOAD_ACTIVE_LIMIT; i++)
@@ -1380,6 +1384,12 @@ static int toggle_pause(downloader_t *context, message_t *message) {
         if (job == NULL) { snprintf(message->error, 256, "The selected download is finishing. Try again after it updates."); result = -1; }
         else {
             thread_sync_lock(job->state);
+            if (message->pause_intent && (job->paused || job->publishing || job->canceled)) {
+                thread_sync_unlock(job->state);
+                db_record_clear(&record);
+                snprintf(message->error, 256, "Download is busy.");
+                return -1;
+            }
             message->paused = !(job->paused && !job->resume_requested);
             job->paused = 1;
             job->resume_requested = !message->paused;
@@ -1804,6 +1814,15 @@ int resume_download(downloader_t *context, uint64_t id, downloader_error_t *erro
     message_t message = {0};
     message.kind = COMMAND_RESUME;
     message.id = id;
+    return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
+}
+
+int downloader_set_paused(downloader_t *context, uint64_t id, int paused, downloader_error_t *error) {
+    if (!context || !id) return fail(error, "A context and positive download ID are required.");
+    message_t message = {0};
+    message.kind = COMMAND_TOGGLE_PAUSE;
+    message.id = id;
+    message.pause_intent = paused ? 1 : -1;
     return send_message(context, &message) == 0 ? 0 : fail(error, message.error);
 }
 

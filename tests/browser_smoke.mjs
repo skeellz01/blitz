@@ -90,13 +90,23 @@ try {
       await writeFile(path.join(dir,'com.blitz.downloads.json'),JSON.stringify(manifest));
     }
   }
-  const ping = await worker.evaluate(() => chrome.runtime.sendNativeMessage('com.blitz.downloads',{version:1,op:'ping'}));
+  // Use an extension page for runtime APIs, independent of worker suspension.
+  const setup = await context.newPage();
+  await setup.goto(origin + 'setup.html');
+  assert.equal(await setup.locator('.logo').evaluate(img => img.naturalWidth),128);
+  for (const [size, file] of Object.entries(extensionManifest.icons)) {
+    const png = await readFile(path.join(extensionDirectory, file));
+    assert.equal(png.readUInt32BE(16),Number(size));
+    assert.equal(png.readUInt32BE(20),Number(size));
+    assert.equal(extensionManifest.action.default_icon[size],file);
+  }
+  const ping = await setup.evaluate(() => chrome.runtime.sendNativeMessage('com.blitz.downloads',{version:1,op:'ping'}));
   assert.equal(ping.ok,true,JSON.stringify(ping)); console.log('Native host connected.');
   const page = await context.newPage();await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await page.getByRole('link',{name:'Download fixture'}).click();
   let state;
   for (let count=0;count<120;count++) {
-    state = await worker.evaluate(() => chrome.storage.local.get('handoffs'));
+    state = await setup.evaluate(() => chrome.storage.local.get('handoffs'));
     if (Object.values(state.handoffs||{}).some(h=>h.stage==='accepted')) break;
     await sleep(100);
   }
@@ -107,13 +117,15 @@ try {
   await popup.getByText('● Blitz connected').waitFor({timeout:15000}); console.log('Popup connected.');
   for (let count=0;count<100;count++) {
     await popup.evaluate(() => chrome.runtime.sendMessage({op:'reconcile'}));
-    state = await worker.evaluate(() => chrome.storage.local.get('handoffs'));
+    state = await setup.evaluate(() => chrome.storage.local.get('handoffs'));
     if (state.handoffs[h.id].status==='completed')break;
     await sleep(100);
   }
   assert.equal(state.handoffs[h.id].status,'completed',JSON.stringify(state));
   assert.deepEqual(await readFile(path.join(downloads,'browser.zip')),bytes);
   await mkdir(path.join(source, 'build'), {recursive:true});
+  await popup.getByRole('button',{name:'Completed',exact:true}).click();
+  await popup.locator('#jobs b').filter({hasText:'browser.zip'}).waitFor({timeout:5000});
   await popup.screenshot({path:path.join(source,'build/blitz-extension-popup.png')});
   console.log(`Real Chromium smoke passed: extension ${id}; native handoff and downloaded bytes verified.`);
 } finally {

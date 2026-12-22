@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
   "name": "Blitz Download Manager",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzVWVT9Iget5dVJxLSdzk99rU3bQxp25iEh/uFEaKjitTwvaqpvHUMkie7yYYlMge59NvvzJVGya9Bs/sFvIecPY8B+5ZeRVVfY6iY2R4PCaKfl33Eplg37HtpANkJOT7p15bQ0O8YFqh4602eBLhshU5Q5VRXYX1v0jZ5J88MOKiszBBiXwZWjop8SO6uzhr0FPDbalDTeAhcMxa8sAFoK+MmvPT0Tf32SAeyMuxwXwwzTrC5Ys9oqDHNR1NltdbcecMJYsNFwnm6slqfMsVj5pBN3W0fIBiYWWEkj7KlcCbe1/VOGIq/FlTKzVPcHI6C+f30Na5QOJpPDV1Ps32EQIDAQAB",
   "minimum_chrome_version": "120",
   "description": "Send public HTTP/HTTPS downloads to Blitz and keep them running in the background.",
   "permissions": ["downloads", "nativeMessaging", "storage", "contextMenus", "webRequest", "alarms"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {"service_worker": "background.js", "type": "module"},
-  "action": {"default_title": "Blitz downloads", "default_popup": "popup.html"},
+  "icons": {"16": "blitz-16.png", "24": "blitz-24.png", "32": "blitz-32.png", "48": "blitz-48.png", "64": "blitz-64.png", "128": "blitz-128.png"},
+  "action": {
+    "default_title": "Blitz downloads",
+    "default_popup": "popup.html",
+    "default_icon": {"16": "blitz-16.png", "24": "blitz-24.png", "32": "blitz-32.png", "48": "blitz-48.png", "64": "blitz-64.png", "128": "blitz-128.png"}
+  },
   "incognito": "not_allowed"
 }

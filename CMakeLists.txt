@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.2)
-project(blitz VERSION 1.0.0 LANGUAGES C)
+project(blitz VERSION 1.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -70,12 +70,19 @@ endif()
 
 # A separate executable keeps interactive output out of Chromium's framed stdout.
 add_executable(blitz_native_host native_host.c)
+if(WIN32)
+    enable_language(RC)
+    configure_file(design/blitz.rc.in blitz.rc @ONLY)
+    target_sources(blitz PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/blitz.rc")
+    target_sources(blitz_native_host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/blitz.rc")
+endif()
 set_target_properties(blitz_native_host PROPERTIES OUTPUT_NAME "blitz-native-host")
 target_link_libraries(blitz_native_host PRIVATE blitz_bridge)
 install(FILES LICENSE DESTINATION share/blitz/licenses)
 install(FILES vendor/cjson/LICENSE DESTINATION share/blitz/licenses RENAME cJSON-LICENSE)
 install(TARGETS blitz blitz_native_host RUNTIME DESTINATION bin)
-set(BLITZ_EXTENSION_FILES manifest.json background.js handoff.js popup.html popup.css popup.js setup.html)
+set(BLITZ_EXTENSION_FILES manifest.json background.js handoff.js popup.html popup.css popup.js setup.html
+    blitz-16.png blitz-24.png blitz-32.png blitz-48.png blitz-64.png blitz-128.png)
 set(BLITZ_EXTENSION_SOURCES)
 foreach(asset IN LISTS BLITZ_EXTENSION_FILES)
     list(APPEND BLITZ_EXTENSION_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/browser-extension/${asset}")

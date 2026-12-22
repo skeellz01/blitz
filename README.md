@@ -1,3 +1,5 @@
+<img src="browser-extension/blitz-128.png" alt="" width="72" height="72">
+
 # Blitz
 
 Blitz is a cross-platform HTTP and HTTPS downloader written in C. It splits eligible files into chunks, downloads them concurrently, and assembles them locally. A shared background service handles jobs from the terminal or the bundled Chromium extension.

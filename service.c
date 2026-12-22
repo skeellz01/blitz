@@ -152,6 +152,61 @@ static void browser_result(cJSON *out, const downloader_browser_result_t *r) {
     cJSON_AddStringToObject(out, "status", db_status_name(r->status));
     cJSON_AddStringToObject(out, "transfer_error", r->error);
 }
+// Keep full history (including signed URLs and local paths) inside Blitz.
+// Send active samples even on history pages so the header stays live.
+static int browser_queue(downloader_t *d, const cJSON *j, cJSON *out, downloader_error_t *e) {
+    const char *view = bj_string(j, "view");
+    uint64_t offset = 0;
+    if (!view || (strcmp(view, "active") && strcmp(view, "completed") && strcmp(view, "all")) ||
+        bj_read_u64(j, "offset", &offset))
+        return fail(e, "Invalid queue page.");
+    downloader_snapshot_t snap = {0};
+    if (downloader_history(d, &snap, e)) return -1;
+    cJSON *jobs = cJSON_AddArrayToObject(out, "jobs");
+    cJSON *samples = cJSON_AddArrayToObject(out, "samples");
+    const char *phases[] = {"Checking", "Downloading", "Assembling", "Publishing"};
+    for (size_t i = 0; i < snap.progress_count; i++) {
+        const downloader_progress_t *p = &snap.progress[i];
+        cJSON *sample = cJSON_CreateObject();
+        cJSON_AddItemToArray(samples, sample);
+        bj_u64(sample, "id", p->id);
+        bj_u64(sample, "attempt", p->attempt);
+        bj_u64(sample, "ms", p->sample_ms);
+        bj_i64(sample, "received", p->received_bytes);
+        bj_i64(sample, "live", p->live_bytes);
+        cJSON_AddStringToObject(sample, "phase", phases[p->phase]);
+        cJSON_AddBoolToObject(sample, "pausing", p->pause_requested);
+        cJSON_AddBoolToObject(sample, "canceling", p->cancel_requested);
+    }
+    size_t count = 0;
+    // Running first, then newest waiting jobs, then history.
+    for (int group = 0; group < 3; group++) {
+        for (size_t i = snap.count; i > 0; i--) {
+            const db_record_t *r = &snap.records[i - 1];
+            if (r->browser_handoff == DB_BROWSER_PREPARED || r->browser_handoff == DB_BROWSER_ABORTED) continue;
+            int rank = r->status == DB_ONGOING ? 0 : (r->status == DB_QUEUED || r->status == DB_PAUSED) ? 1 : 2;
+            for (size_t k = 0; k < snap.progress_count; k++)
+                if (snap.progress[k].id == r->id) rank = 0;
+            if (rank != group || (!strcmp(view, "active") && rank == 2) ||
+                (!strcmp(view, "completed") && r->status != DB_COMPLETED)) continue;
+            if (count++ < offset || count - offset > 30) continue;
+            const char *name = r->destination;
+            for (const char *c = name; *c; c++)
+                if (*c == '/' || *c == '\\') name = c + 1;
+            cJSON *row = cJSON_CreateObject();
+            cJSON_AddItemToArray(jobs, row);
+            bj_u64(row, "id", r->id);
+            cJSON_AddStringToObject(row, "name", *name ? name : "Download");
+            cJSON_AddStringToObject(row, "status", db_status_name(r->status));
+            bj_i64(row, "total", r->total_size);
+            bj_i64(row, "saved", r->completed_bytes);
+        }
+    }
+    bj_u64(out, "count", count);
+    downloader_snapshot_clear(&snap);
+    return 0;
+}
+
 static int process(service_t *s, const cJSON *j, cJSON *out, downloader_error_t *e) {
     const cJSON *version = cJSON_GetObjectItemCaseSensitive(j, "version");
     const char *op = bj_string(j, "op");
@@ -198,6 +253,13 @@ static int process(service_t *s, const cJSON *j, cJSON *out, downloader_error_t 
             browser_result(out, &r);
         }
         return rc;
+    }
+    if (!strcmp(op, "browser_queue")) return browser_queue(d, j, out, e);
+    if (!strcmp(op, "browser_pause") || !strcmp(op, "browser_resume") || !strcmp(op, "browser_cancel")) {
+        uint64_t id;
+        if (bj_read_u64(j, "job_id", &id) || !id) return fail(e, "Invalid job ID.");
+        if (!strcmp(op, "browser_cancel")) return downloader_cancel(d, id, e);
+        return downloader_set_paused(d, id, !strcmp(op, "browser_pause"), e);
     }
     if (!strcmp(op, "history")) {
         downloader_snapshot_t snapshot = {0};
