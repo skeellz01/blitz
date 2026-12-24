@@ -7,7 +7,11 @@
 #include "tui_model.h"
 #include "file.h"
 #include "browser.h"
+#ifdef BLITZ_VT
+#include "tui_vt.h"
+#else
 #include <notcurses/notcurses.h>
+#endif
 #include <inttypes.h>
 #include <locale.h>
 #include <signal.h>
@@ -42,7 +46,7 @@ typedef struct {
     blitz_client_t *context;
     struct notcurses *nc;
     struct ncplane *screen, *modal, *banner;
-    struct ncreader *reader;
+    struct ncplane *reader;
     downloader_snapshot_t snapshot;
     tui_rate_t rates[DOWNLOAD_ACTIVE_LIMIT];
     size_t *visible, count, offset;
@@ -72,9 +76,13 @@ static const char* text_or_empty(const char *value) { return value != NULL ? val
 static const char *phases[] = {"Checking", "Downloading", "Assembling", "Publishing"};
 
 static uint64_t channels(uint32_t fg, uint32_t bg) {
+#ifdef BLITZ_VT
+    return ((uint64_t)fg << 32) | bg;
+#else
     uint64_t c = 0;
     ncchannels_set_fg_rgb(&c, fg); ncchannels_set_bg_rgb(&c, bg);
     return c;
+#endif
 }
 
 // Clip by terminal columns, never raw bytes. Sanitizing also keeps remote
@@ -244,7 +252,7 @@ static int refresh(ui_t *u, downloader_error_t *error) {
 }
 
 static void destroy_modal(ui_t *u) {
-    if (u->reader) { ncreader_destroy(u->reader, NULL); u->reader = NULL; }
+    if (u->reader) { ncplane_destroy(u->reader); u->reader = NULL; }
     if (u->modal) { ncplane_destroy(u->modal); u->modal = NULL; }
 }
 
@@ -273,10 +281,7 @@ static int create_modal(ui_t *u) {
         struct ncplane *p = ncplane_create(u->modal, &input);
         if (!p) return -1;
         ncplane_set_base(p, " ", 0, channels(WHITE, SELECT));
-        ncreader_options ro = {.tchannels = channels(WHITE, SELECT),
-            .flags = NCREADER_OPTION_NOCMDKEYS};
-        u->reader = ncreader_create(p, &ro);
-        if (!u->reader) return -1; // ncreader owns p even on failure.
+        u->reader = p;
     }
     return 0;
 }
@@ -321,7 +326,9 @@ static int open_dialog(ui_t *u, dialog_t dialog) {
 static int reflow(ui_t *u) {
     if (u->banner) { ncplane_destroy(u->banner); u->banner = NULL; }
     destroy_modal(u);
+#ifndef BLITZ_VT
     notcurses_refresh(u->nc, NULL, NULL);
+#endif
     u->rows = (int)ncplane_dim_y(u->screen); u->cols = (int)ncplane_dim_x(u->screen);
     u->small_quit = 0;
     return create_modal(u);
@@ -491,7 +498,7 @@ static int codepoint_width(const char *value, size_t at) {
 // Editing/reflow must never discard the prefix of a long URL or directory.
 static void draw_reader(ui_t *u) {
     if (!u->reader || !u->draft) return;
-    struct ncplane *plane = ncreader_plane(u->reader);
+    struct ncplane *plane = u->reader;
     int width = (int)ncplane_dim_x(plane) - 1;
     if (u->input_cursor < u->input_view) u->input_view = u->input_cursor;
     int cursor_columns = 0;
@@ -551,7 +558,11 @@ static int edit_input(ui_t *u, const ncinput *in) {
         memmove(u->draft + cursor, u->draft + at, length - at + 1);
     } else if (!ctrl && !ncinput_alt_p(in) && key >= 32 && key < 0x110000) {
         unsigned char utf8[5] = {0};
+#ifdef BLITZ_VT
+        int bytes = vt_encode(key, utf8);
+#else
         int bytes = notcurses_ucs32_to_utf8(&key, 1, utf8, 4);
+#endif
         if (bytes <= 0) return 0;
         // Exclude C1 controls and non-scalar values just as display sanitizing does.
         if ((key >= 0x7f && key <= 0x9f) || (key >= 0xd800 && key <= 0xdfff)) return 0;
@@ -685,7 +696,7 @@ static void draw_modal(ui_t *u) {
     if (*u->dialog_error) text(u, p, h - 2, 3, w - 6, RED, PANEL, u->dialog_error);
     if (u->reader) {
         draw_reader(u);
-        struct ncplane *input = ncreader_plane(u->reader);
+        struct ncplane *input = u->reader;
         ncplane_move_top(input);
         if (u->focus == 0) {
             unsigned cy, cx; int ay, ax;
@@ -1011,7 +1022,7 @@ static int handle_input(ui_t *u, ncinput *in) {
     return 0;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(BLITZ_VT)
 // An initialization failure can leave late replies to terminal capability
 // queries in stdin after Notcurses has restored canonical mode. Drain those
 // briefly before handing input to the line-oriented console fallback.
@@ -1038,6 +1049,14 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
     downloader_error_t local = {0}; if (!error) error = &local;
     if (!context) { snprintf(error->message, sizeof(error->message), "A downloader context is required."); return -2; }
     ui_t u = {0}; u.context = context;
+#ifdef BLITZ_VT
+    setlocale(LC_CTYPE, "");
+    u.nc = vt_open();
+    if (!u.nc) {
+        snprintf(error->message, sizeof(error->message), "Unable to initialize terminal display");
+        return -2;
+    }
+#else
     notcurses_options options = {.loglevel = NCLOGLEVEL_SILENT,
         .flags = NCOPTION_SUPPRESS_BANNERS | NCOPTION_NO_FONT_CHANGES | NCOPTION_NO_QUIT_SIGHANDLERS};
 #ifndef _WIN32
@@ -1062,13 +1081,14 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
         snprintf(error->message, sizeof(error->message), "Unable to initialize Notcurses for this terminal");
         return -2;
     }
+    u.ascii = !notcurses_canutf8(u.nc);
+    notcurses_mice_enable(u.nc, NCMICE_BUTTON_EVENT);
+#endif
     u.screen = notcurses_stdplane(u.nc);
     u.rows = (int)ncplane_dim_y(u.screen); u.cols = (int)ncplane_dim_x(u.screen);
-    u.ascii = !notcurses_canutf8(u.nc);
     interrupted = 0;
     void (*old_int)(int) = signal(SIGINT, on_signal);
     void (*old_term)(int) = signal(SIGTERM, on_signal);
-    notcurses_mice_enable(u.nc, NCMICE_BUTTON_EVENT);
     notcurses_cursor_disable(u.nc);
     int result = 0;
     uint64_t next_refresh = 0;
@@ -1087,12 +1107,17 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
             if (reflow(&u)) { snprintf(error->message, sizeof(error->message), "Unable to resize terminal interface."); result = -1; break; }
         }
         if (draw(&u)) { snprintf(error->message, sizeof(error->message), "Unable to render the terminal interface."); result = -1; break; }
+        ncinput input = {0};
+#ifdef BLITZ_VT
+        input.id = vt_input(u.nc, &input, 100);
+#else
         // notcurses_get expects an absolute CLOCK_MONOTONIC deadline.
         struct timespec deadline;
         clock_gettime(CLOCK_MONOTONIC, &deadline);
         deadline.tv_nsec += 100000000;
         if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
-        ncinput input = {0}; input.id = notcurses_get(u.nc, &deadline, &input);
+        input.id = notcurses_get(u.nc, &deadline, &input);
+#endif
         int input_failed = 0;
         // Bound an input burst so sustained mouse/key events cannot starve
         // progress refreshes, countdowns, or signal handling.
@@ -1100,7 +1125,11 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
             if (handle_input(&u, &input)) { input_failed = 1; break; }
             if (batch + 1 < 256) {
                 memset(&input, 0, sizeof(input));
+#ifdef BLITZ_VT
+                input.id = vt_input(u.nc, &input, 0);
+#else
                 input.id = notcurses_get_nblock(u.nc, &input);
+#endif
             }
         }
         if (input_failed) {

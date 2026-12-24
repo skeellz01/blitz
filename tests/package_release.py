@@ -48,6 +48,8 @@ def main():
         if installed_version.strip() != version:
             raise RuntimeError(f"Unexpected installed version: {installed_version!r}")
         subprocess.run([host], input=b"", check=True, env=env, timeout=10)
+        subprocess.run([sys.executable, "tests/release_terminal.py", blitz, root / "terminal"],
+                       check=True, env=env, timeout=45)
         setup_test = build / ("Release" if windows else "") / f"browser_setup_tests{suffix}"
         # This fixture uses fake launch and registry services.
         subprocess.run([setup_test, root / "setup", blitz], check=True, timeout=30)

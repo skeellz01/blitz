@@ -324,7 +324,7 @@ def test_launch_modes(executable, root):
     for name, mode, term, expected, exit_key in (
         ("auto", None, "xterm-256color", "B L I T Z", "q"),
         ("console", "--console", "xterm-256color", "Choice:", "5\n"),
-        ("fallback", None, "blitz-invalid-terminal", "Choice:", "5\n"),
+        ("fallback", None, "dumb", "Choice:", "5\n"),
     ):
         terminal = Terminal(executable, root / name, mode=mode, term=term, expected=expected)
         try:
@@ -409,6 +409,10 @@ def test_settings_cursor(executable, root):
             # Rasterization may briefly hide the cursor. Every visible position
             # across complete frames must still be the same editing location.
             positions = terminal.screen.visible_positions
+            # An unchanged frame needs no cursor movement or output.
+            cursor = terminal.screen.cursor
+            if not cursor.hidden:
+                positions.add((cursor.y, cursor.x))
             assert len(positions) == 1, sorted(positions)
             return next(iter(positions))
 

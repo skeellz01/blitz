@@ -14,7 +14,7 @@ Download and extract the archive for your platform from [GitHub Releases](https:
 | Ubuntu x64 | Ubuntu 24.04 x64 with `libcurl4t64` and `libssl3t64` | `./bin/blitz` |
 | macOS Apple Silicon | macOS 15 or later with Homebrew `openssl@3` installed | `./bin/blitz` |
 
-Run `blitz --version` to check the installed version. The desktop archives use the console interface. Build from source with Notcurses to enable the optional dashboard. See the [v1 release notes](RELEASE_NOTES.md) and [browser setup](browser-extension/README.md).
+Run `blitz --version` to check the installed version. Run Blitz in an interactive terminal to open the dashboard. Use `blitz --console` for the text menu. See the [v1 release notes](RELEASE_NOTES.md) and [browser setup](browser-extension/README.md).
 
 ## Downloads
 
@@ -28,7 +28,7 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 - CMake (currently requires 4.2 or newer)
 - libcurl 7.85 or newer, built with HTTP and HTTPS support
 - OpenSSL 3.0 or newer Crypto library for SHA-256 (independent of libcurl’s TLS backend)
-- Notcurses 3 and pkg-config for the optional dashboard (`notcurses-core`; no multimedia APIs used)
+- Optional on Unix builds with automatic renderer selection: Notcurses 3 and pkg-config
 - Python 3 for the local-server network tests
 
 ## Building
@@ -53,9 +53,11 @@ To build just the application without Python or test targets, configure with `-D
 
 ## Running Blitz
 
-In an interactive terminal, Blitz opens its midnight-cyan dashboard automatically when Notcurses is available. Use at least **80 columns × 24 rows**; at **110 columns** the inspector appears beside the list. Smaller terminals show a resize notice while downloads keep running. No special font is required. Notcurses adapts colors to terminal capabilities; Unicode borders have ASCII equivalents.
+Run `blitz` in Windows Terminal or an interactive macOS or Linux terminal to open the dashboard. The desktop archives include the renderer. Use at least **80 columns × 24 rows**. At **110 columns** the inspector appears beside the list. Smaller windows show a resize notice while downloads continue.
 
-On macOS, install the dashboard dependency with `brew install notcurses pkg-config`, then configure and build:
+Use `--console` for the text menu or `--tui` to require the dashboard. Redirected input or output, a dumb terminal, or a terminal that fails initialization selects the console automatically. Both modes support `--data-dir` and `--downloads-dir`.
+
+To build the same dashboard as the desktop archives, run
 
 ```sh
 cmake -S . -B build -DBLITZ_TUI=ON
@@ -63,11 +65,7 @@ cmake --build build
 ./build/blitz
 ```
 
-On Linux, install your distribution's Notcurses development package and pkg-config. Windows dashboard builds require a compatible Notcurses 3 installation, such as MSYS2/UCRT with ConPTY; console-only MSVC builds remain available. Native Windows/Linux TUI behavior has not yet been validated.
-
-`BLITZ_TUI=AUTO` is the default: enable the dashboard when pkg-config finds `notcurses-core >= 3.0`, otherwise build the console. `ON` requires the dependency and reports a configuration error if it is missing; `OFF` builds without Notcurses. Set `PKG_CONFIG_PATH` when using a custom installation prefix.
-
-Use `--tui` to require the dashboard or `--console` to select the console explicitly. These flags are mutually exclusive and work with `--data-dir` and `--downloads-dir`. Redirected stdin/stdout automatically uses the console. Explicit `--tui` requires terminal stdin/stdout and a usable `TERM`; an automatic TUI initialization failure falls back to the console.
+The default source setting, `BLITZ_TUI=AUTO`, prefers Notcurses 3 on Unix when detected by pkg-config and otherwise uses the built-in renderer. Choose `OFF` for a console-only build.
 
 | Key | Action |
 | --- | --- |
@@ -100,7 +98,7 @@ Press `c` on the dashboard (or enter `c` at the console menu) to clear completed
 
 The All, Active, Waiting, Completed, and Failed filters preserve selection by job ID. Waiting includes queued and paused jobs in FIFO order. Live bytes include in-flight writes and may exceed saved checkpoint bytes; only durable checkpoints are used for recovery. Speed uses newly received bytes over a rolling three-second window, excluding recovered bytes. Unknown sizes show no percentage/ETA. Checking, downloading, assembling, and publishing are distinct phases; a completed status requires durable publication. On-complete countdowns remain visible above dialogs.
 
-Optional POSIX terminal integration tests require `pyte` (`python3 -m pip install pyte`) and can be enabled with `-DBLITZ_TUI_TERMINAL_TESTS=ON`. They run the actual Notcurses renderer in a PTY at wide/compact sizes, resize forms, exercise Unicode input and mouse events, and use **fake OS actions only**. To save rendered text snapshots, set `BLITZ_TUI_SNAPSHOTS=/absolute/output/path`; installing Pillow additionally enables PNG snapshots. The normal test suite does not require either Python package.
+Optional POSIX terminal integration tests require `pyte` (`python3 -m pip install pyte`) and can be enabled with `-DBLITZ_TUI_TERMINAL_TESTS=ON`. They run the configured dashboard renderer in a PTY at wide/compact sizes, resize forms, exercise Unicode input and mouse events, and use **fake OS actions only**. To save rendered text snapshots, set `BLITZ_TUI_SNAPSHOTS=/absolute/output/path`; installing Pillow additionally enables PNG snapshots. The normal test suite does not require either Python package.
 
 ### Console interface
 

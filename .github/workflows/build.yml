@@ -4,7 +4,7 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
-  # Exercise portable core/bridge behavior with the console backend; renderer
+  # Exercise portable core/bridge behavior with the built-in terminal backend; renderer
   # and real-browser checks require their own terminal/browser environments.
   desktop:
     strategy:
@@ -33,14 +33,14 @@ jobs:
         run: vcpkg install curl:x64-windows openssl:x64-windows
       - name: Configure Linux
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=OFF -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DCMAKE_BUILD_TYPE=Debug
       - name: Configure macOS
         if: runner.os == 'macOS'
-        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=OFF -DCMAKE_BUILD_TYPE=Debug -DCURL_ROOT="$(brew --prefix curl)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DCMAKE_BUILD_TYPE=Debug -DCURL_ROOT="$(brew --prefix curl)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
       - name: Configure Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake -S . -B build -A x64 -DBLITZ_TUI=OFF -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+        run: cmake -S . -B build -A x64 -DBLITZ_TUI=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - run: cmake --build build --config Debug --parallel
       - name: Test Unix
         if: runner.os != 'Windows'

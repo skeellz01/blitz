@@ -1,0 +1,74 @@
+"""Check the extracted executable in an interactive terminal and with redirected input."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def interactive(args):
+    if os.name == "nt":
+        from winpty import PtyProcess
+        # Native Windows shells generally don't define TERM.
+        os.environ.pop("TERM", None)
+        terminal = PtyProcess.spawn(args, dimensions=(35, 120))
+        try:
+            output = ""
+            while "B L I T Z" not in output:
+                output += terminal.read(4096)
+                if "Choice:" in output:
+                    raise RuntimeError("Packaged executable defaulted to the console")
+            terminal.write("q")
+            deadline = time.monotonic() + 10
+            while terminal.isalive() and time.monotonic() < deadline:
+                time.sleep(.1)
+            if terminal.isalive() or terminal.exitstatus != 0:
+                raise RuntimeError("Dashboard did not exit cleanly")
+        finally:
+            terminal.close()
+    else:
+        import fcntl
+        import pty
+        import struct
+        import termios
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+            before = termios.tcgetattr(slave)
+            with subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
+                                  env=dict(os.environ, TERM="xterm-256color")) as child:
+                try:
+                    output = b""
+                    while b"B L I T Z" not in output:
+                        output += os.read(master, 65536)
+                        if b"Choice:" in output:
+                            raise RuntimeError("Packaged executable defaulted to the console")
+                    os.write(master, b"q")
+                    while b"\x1b[?1049l" not in output:
+                        output += os.read(master, 65536)
+                    code = child.wait(timeout=10)
+                    after = termios.tcgetattr(slave)
+                    # macOS sets PENDIN while restoring canonical input.
+                    after[3] &= ~getattr(termios, "PENDIN", 0)
+                    before[3] &= ~getattr(termios, "PENDIN", 0)
+                    if code or after != before:
+                        raise RuntimeError(f"Dashboard exited {code}, settings {before} -> {after}")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+if __name__ == "__main__":
+    root = Path(sys.argv[2])
+    root.mkdir(parents=True, exist_ok=True)
+    args = [sys.argv[1], "--standalone", "--data-dir", str(root / "data"),
+            "--downloads-dir", str(root / "downloads")]
+    interactive(args)
+    for flags in ([], ["--console"]):
+        result = subprocess.run(args + flags, input=b"5\n", capture_output=True, check=True, timeout=10)
+        if b"Choice:" not in result.stdout or b"\x1b[?1049h" in result.stdout:
+            raise RuntimeError("Expected the plain console for redirected input")
+    print("Packaged dashboard startup, exit and console fallback passed.")

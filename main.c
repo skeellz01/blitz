@@ -309,7 +309,7 @@ static int run(int argc, char **argv) {
     client_set_standalone(standalone);
 #ifndef BLITZ_HAS_TUI
     if (interface_mode == 1) {
-        fputs("This build has no Notcurses TUI. Rebuild with -DBLITZ_TUI=ON.\n", stderr);
+        fputs("This build has no TUI. Rebuild with -DBLITZ_TUI=ON.\n", stderr);
         return EXIT_FAILURE;
     }
 #endif
@@ -328,14 +328,17 @@ static int run(int argc, char **argv) {
     }
 #ifdef BLITZ_HAS_TUI
     const char *term = getenv("TERM");
-    int terminal = isatty(fileno(stdin)) && isatty(fileno(stdout)) &&
-                   term != NULL && *term != 0 && strcmp(term, "dumb") != 0;
+    int terminal = isatty(fileno(stdin)) && isatty(fileno(stdout));
+#ifndef _WIN32
+    terminal = terminal && term && *term;
+#endif
+    if (term && !strcmp(term, "dumb")) terminal = 0;
     if (interface_mode == 1 || (interface_mode == 0 && terminal)) {
         int result = terminal ? tui_run(context, &error) : -2;
-        if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires interactive stdin/stdout and a usable TERM.");
+        if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires an interactive terminal.");
         if (result != -2 || interface_mode == 1) {
             if (result != 0) fprintf(stderr, "%s\n", error.message);
-            // Start at column zero after Notcurses restores the saved cursor.
+            // Start at column zero after Blitz restores the saved cursor.
             puts(client_is_remote(context) ? "\nDetached. Downloads continue in the background." : "\nFinishing current requests and saving checkpoints...");
             int closed = client_close(context, &error);
             if (closed != 0) fprintf(stderr, "%s\n", error.message);
