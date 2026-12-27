@@ -61,3 +61,5 @@ a,code {color:#90baff}
 body.help {width:auto; max-width:760px; margin:30px auto; padding:20px; color:#c7ccdb}
 .help ol {list-style:decimal; padding-left:25px}
 @media(prefers-reduced-motion:reduce) {progress::-webkit-progress-value {transition:none}}
+
+#update {margin:10px 18px 0; color:#91bcff; font-size:12px}

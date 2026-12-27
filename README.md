@@ -16,6 +16,14 @@ Download and extract the archive for your platform from [GitHub Releases](https:
 
 Run `blitz --version` to check the installed version. Run Blitz in an interactive terminal to open the dashboard. Use `blitz --console` for the text menu. See the [v1 release notes](RELEASE_NOTES.md) and [browser setup](browser-extension/README.md).
 
+## Updating Blitz
+
+Starting in v1.2.0, the dashboard, console and browser popup share a daily check for the latest stable release on GitHub. The check sends no download history or account credentials. Run `blitz --disable-update-checks` to opt out or `blitz --enable-update-checks` to turn checks back on.
+
+Press **u** in the dashboard or console, or run `blitz --update`, to check manually and review the release notes. Press Enter to defer, type `skip` to hide that version’s notice, or type the exact confirmation shown, such as `install v1.2.1`. The browser popup can only notify you. Each installation requires fresh approval in a terminal.
+
+Blitz fetches the matching desktop archive directly from GitHub Releases after approval. It checks the Ed25519 signature on the checksum list and verifies the archive before stopping the service. Active jobs are paused for restart. Resume them in Blitz. Keep the entire extracted release in a folder you can write to, including the hidden `.blitz-package` file. For protected installations or versions before v1.2.0, stop the service and upgrade manually. Reload a bundled unpacked extension in your browser after an update. Separately installed extensions must be updated separately.
+
 ## Downloads
 
 There are three active download slots. Each parallel download uses up to ten workers with equal contiguous shares: a 1024 MB file gives each worker about 102.4 MB. Shares differ by at most one byte when rounding is needed. Each worker requests its share in pieces of up to 4 MiB, saving completed pieces as recovery checkpoints. Three active downloads can therefore use up to thirty transfer workers.
@@ -25,6 +33,7 @@ Parallel transfers require a known size, range support, and a strong ETag so tha
 ## Built with
 
 - C (C17)
+- Go 1.23 or newer for the [release updater](updater/README.md). Use `-DBLITZ_UPDATER=ON` to require it or `OFF` to omit it. Only complete release archives support in-place installation.
 - CMake (currently requires 4.2 or newer)
 - libcurl 7.85 or newer, built with HTTP and HTTPS support
 - OpenSSL 3.0 or newer Crypto library for SHA-256 (independent of libcurl’s TLS backend)

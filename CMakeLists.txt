@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.2)
-project(blitz VERSION 1.1.2 LANGUAGES C)
+project(blitz VERSION 1.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -21,7 +21,7 @@ if(WIN32)
 endif()
 # The terminal client and native host share one codec/transport implementation;
 # the service still delegates durable decisions to blitz_core.
-add_library(blitz_bridge STATIC bridge_json.c ipc.c service.c client.c browser.c vendor/cjson/cJSON.c)
+add_library(blitz_bridge STATIC bridge_json.c update.c ipc.c service.c client.c browser.c vendor/cjson/cJSON.c)
 target_link_libraries(blitz_bridge PUBLIC blitz_core)
 set(BLITZ_CHROME_EXTENSION_ID "" CACHE STRING "Published Chrome Web Store extension ID")
 set(BLITZ_EDGE_EXTENSION_ID "" CACHE STRING "Published Microsoft Edge Add-ons extension ID")
@@ -35,7 +35,7 @@ foreach(store CHROME EDGE)
 endforeach()
 configure_file(browser_release.h.in browser_release.h @ONLY)
 target_include_directories(blitz_bridge PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_compile_definitions(blitz_bridge PRIVATE CJSON_NESTING_LIMIT=64)
+target_compile_definitions(blitz_bridge PRIVATE CJSON_NESTING_LIMIT=64 BLITZ_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_compile_definitions(blitz_bridge PRIVATE _WIN32_WINNT=0x0601)
 endif()
@@ -83,6 +83,34 @@ target_link_libraries(blitz_native_host PRIVATE blitz_bridge)
 install(FILES LICENSE DESTINATION share/blitz/licenses)
 install(FILES vendor/cjson/LICENSE DESTINATION share/blitz/licenses RENAME cJSON-LICENSE)
 install(TARGETS blitz blitz_native_host RUNTIME DESTINATION bin)
+# The self-contained helper is versioned so Windows never has to overwrite
+# the process performing the installation. Source-only builds can omit Go.
+find_program(BLITZ_GO go)
+if(BLITZ_GO)
+    set(UPDATER_DEFAULT ON)
+else()
+    set(UPDATER_DEFAULT OFF)
+endif()
+option(BLITZ_UPDATER "Build the GitHub Releases updater" ${UPDATER_DEFAULT})
+if(BLITZ_UPDATER)
+    if(NOT BLITZ_GO)
+        message(FATAL_ERROR "The updater requires Go 1.23 or newer")
+    endif()
+    install(FILES updater/Go-LICENSE DESTINATION share/blitz/licenses)
+    set(UPDATER_NAME "blitz-updater-${PROJECT_VERSION}${CMAKE_EXECUTABLE_SUFFIX}")
+    set(UPDATER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/updater")
+    file(GLOB UPDATER_FILES CONFIGURE_DEPENDS "${UPDATER_DIR}/*.go")
+    set(UPDATER_BIN "${CMAKE_CURRENT_BINARY_DIR}/tools/${UPDATER_NAME}")
+    add_custom_command(OUTPUT "${UPDATER_BIN}"
+        COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0 "${BLITZ_GO}" build -trimpath -buildvcs=false
+            -ldflags "-s -w -X main.version=${PROJECT_VERSION}" -o "${UPDATER_BIN}" .
+        WORKING_DIRECTORY "${UPDATER_DIR}"
+        DEPENDS ${UPDATER_FILES} "${UPDATER_DIR}/go.mod" "${UPDATER_DIR}/release.pub"
+        VERBATIM)
+    add_custom_target(blitz_updater ALL DEPENDS "${UPDATER_BIN}")
+    add_dependencies(blitz blitz_updater)
+    install(PROGRAMS "${UPDATER_BIN}" DESTINATION bin)
+endif()
 set(BLITZ_EXTENSION_FILES manifest.json background.js handoff.js popup.html popup.css popup.js setup.html
     blitz-16.png blitz-24.png blitz-32.png blitz-48.png blitz-64.png blitz-128.png)
 set(BLITZ_EXTENSION_SOURCES)
@@ -109,6 +137,10 @@ add_custom_target(browser_extension_package
 
 include(CTest)
 if(BUILD_TESTING)
+    if(BLITZ_UPDATER)
+        add_test(NAME updater COMMAND "${BLITZ_GO}" test ./...)
+        set_tests_properties(updater PROPERTIES WORKING_DIRECTORY "${UPDATER_DIR}" TIMEOUT 180)
+    endif()
     add_test(NAME cli_version COMMAND blitz --version)
     set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "^Blitz ${PROJECT_VERSION}")
     add_executable(browser_setup_tests tests/browser_setup_test.c)

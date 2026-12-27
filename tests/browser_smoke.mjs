@@ -44,6 +44,8 @@ await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
 try {
   await mkdir(home,{recursive:true});
+  await mkdir(data,{recursive:true});
+  await writeFile(path.join(data,'update-preference'),'off');
   context = await chromium.launchPersistentContext(profile, {headless:true, channel:'chromium',
     executablePath:process.env.BLITZ_CHROMIUM_EXECUTABLE,
     env:{...process.env,HOME:home,XDG_DATA_HOME:path.join(home,'.local/share'),XDG_CONFIG_HOME:path.join(home,'.config')},

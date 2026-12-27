@@ -445,6 +445,11 @@ int ipc_spawn_service(const char *exe, const downloader_config_t *cfg, downloade
         args[5] = "--downloads-dir";
         args[6] = cfg->downloads_directory;
     }
+    return ipc_launch(args, 1, e);
+}
+
+int ipc_launch(const char *const *args, int background, downloader_error_t *e) {
+    const char *exe = args[0];
 #ifdef _WIN32
     wchar_t *application = wide(exe);
     size_t cap = 0;
@@ -482,15 +487,28 @@ int ipc_spawn_service(const char *exe, const downloader_config_t *cfg, downloade
     STARTUPINFOW si = {0};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};
+    // Give interactive reviews their own console so the original shell cannot
+    // consume the confirmation once Blitz exits to release its executable.
+    int review = !background && (!strcmp(args[1], "return") || !strcmp(args[1], "review"));
     BOOL ok = command && CreateProcessW(application, command, NULL, NULL, FALSE,
-                                        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
+                                        background ? CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP : review ? CREATE_NEW_CONSOLE : 0, NULL, NULL, &si, &pi);
     free(command);
     free(application);
     if (!ok)
-        return fail(e, "Unable to start Blitz service.");
+        return fail(e, "Unable to launch Blitz process.");
     CloseHandle(pi.hThread);
+    DWORD status = 0;
+    if (!background && !review) {
+        if (WaitForSingleObject(pi.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(pi.hProcess, &status)) status = 1;
+    }
     CloseHandle(pi.hProcess);
+    if (status) return fail(e, "Unable to change the update preference.");
 #else
+    if (!background) {
+        execv(exe, (char *const *)args);
+        return fail(e, "Unable to launch Blitz updater.");
+    }
     // Enumerate before fork: the configured descriptor limit can exceed a
     // million on desktop systems. Closing that entire range delays startup.
     DIR *descriptors = opendir("/dev/fd");

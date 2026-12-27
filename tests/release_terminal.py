@@ -8,7 +8,7 @@ import time
 
 def check_layout(output):
     # ASCII labels alone also pass when the console double-encodes UTF-8.
-    for glyph in ("B L I T Z", "↯", "╭", "─", "╮", "│", "╰", "╯"):
+    for glyph in ("B L I T Z", "u Update", "↯", "╭", "─", "╮", "│", "╰", "╯"):
         if glyph not in output:
             raise RuntimeError(f"Missing dashboard glyph {glyph!r} in {ascii(output[-1500:])}")
 
@@ -76,6 +76,14 @@ if __name__ == "__main__":
     root.mkdir(parents=True, exist_ok=True)
     args = [sys.argv[1], "--standalone", "--data-dir", str(root / "data"),
             "--downloads-dir", str(root / "downloads")]
+    (root / "data").mkdir(exist_ok=True)
+    for flag, expected in [("--enable-update-checks", b"on"), ("--disable-update-checks", b"off")]:
+        subprocess.run(args + [flag], check=True, timeout=10)
+        if (root / "data" / "update-preference").read_bytes() != expected:
+            raise RuntimeError("Update preference was not saved")
+    piped = subprocess.run(args + ["--update"], input=b"install v1.2.1\n", capture_output=True, timeout=10)
+    if piped.returncode == 0 or b"interactive terminal" not in piped.stderr:
+        raise RuntimeError("Updater accepted redirected input")
     interactive(args)
     for flags in ([], ["--console"]):
         result = subprocess.run(args + flags, input=b"5\n", capture_output=True, check=True, timeout=10)

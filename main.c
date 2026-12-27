@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "client.h"
+#include "update.h"
 #include "console.h"
 #include "service.h"
 #include "browser.h"
@@ -38,6 +39,13 @@ static int menu_events(void *argument) {
     console_events_t *events = argument;
     downloader_notice_t notice;
     int printed = 0;
+    static char last_update[40];
+    const char *tag = update_available(client_data_directory(events->context));
+    if (*tag && strcmp(last_update, tag)) {
+        snprintf(last_update, sizeof(last_update), "%s", tag);
+        printf("\n[Blitz] %s available. Choose u to review it.\n", tag);
+        printed = 1;
+    }
     while (client_next_notice(events->context, &notice, NULL) == 1) {
         if (notice.kind == DOWNLOAD_NOTICE_COMPLETED)
             printf("\n[Blitz] Download #%" PRIu64 " completed: %s\n", notice.id, notice.message);
@@ -278,11 +286,15 @@ static int run(int argc, char **argv) {
     }
     downloader_config_t config = {0};
     int service_mode = 0, stop_service = 0, standalone = 0, background = 0;
+    const char *update_mode = NULL;
     int interface_mode = 0; // 0 automatic, 1 TUI, 2 console.
     // Explicit paths are also useful when running isolated integration tests.
     for (int i = 1; i < argc; i++) {
         if (i + 1 < argc && strcmp(argv[i], "--data-dir") == 0) config.data_directory = argv[++i];
         else if (i + 1 < argc && strcmp(argv[i], "--downloads-dir") == 0) config.downloads_directory = argv[++i];
+        else if (!update_mode && !strcmp(argv[i], "--update")) update_mode = "review";
+        else if (!update_mode && !strcmp(argv[i], "--enable-update-checks")) update_mode = "enable";
+        else if (!update_mode && !strcmp(argv[i], "--disable-update-checks")) update_mode = "disable";
         else if (strcmp(argv[i], "--background") == 0) background = 1;
         else if (strcmp(argv[i], "--service") == 0) service_mode = 1;
         else if (strcmp(argv[i], "--stop-service") == 0) stop_service = 1;
@@ -290,13 +302,21 @@ static int run(int argc, char **argv) {
         else if (strcmp(argv[i], "--tui") == 0 && interface_mode == 0) interface_mode = 1;
         else if (strcmp(argv[i], "--console") == 0 && interface_mode == 0) interface_mode = 2;
         else {
-            fprintf(stderr, "Usage: blitz --version\n       blitz [--tui | --console | --service | --stop-service] [--standalone] [--data-dir PATH] [--downloads-dir PATH]\n");
+            fprintf(stderr, "Usage: blitz --version | --update | --enable-update-checks | --disable-update-checks\n       blitz [--tui | --console | --service | --stop-service] [--standalone] [--data-dir PATH] [--downloads-dir PATH]\n");
             return EXIT_FAILURE;
         }
     }
     downloader_error_t error = {0};
     if ((service_mode + stop_service + standalone > 1) || ((service_mode || stop_service) && interface_mode)) {
         fputs("Choose either an interface, service, stop-service, or standalone mode.\n", stderr); return EXIT_FAILURE;
+    }
+    if (update_mode) {
+        if (background || service_mode || stop_service) return EXIT_FAILURE;
+        if (!strcmp(update_mode, "review") && (!isatty(fileno(stdin)) || !isatty(fileno(stdout)))) {
+            fputs("Open an interactive terminal to review updates.\n", stderr);
+            return EXIT_FAILURE;
+        }
+        return update_review(&config, update_mode, interface_mode, standalone);
     }
     if (background && (!service_mode || ipc_redirect_log(&config, &error))) return EXIT_FAILURE;
     if (service_mode || stop_service) {
@@ -326,9 +346,13 @@ static int run(int argc, char **argv) {
         fprintf(stderr, "%s\n", error.message);
         return EXIT_FAILURE;
     }
+    int interactive = isatty(fileno(stdin)) && isatty(fileno(stdout));
+#ifndef BLITZ_CONSOLE_TESTING
+    if (interactive) update_check(client_data_directory(context));
+#endif
 #ifdef BLITZ_HAS_TUI
     const char *term = getenv("TERM");
-    int terminal = isatty(fileno(stdin)) && isatty(fileno(stdout));
+    int terminal = interactive;
 #ifndef _WIN32
     terminal = terminal && term && *term;
 #endif
@@ -337,6 +361,13 @@ static int run(int argc, char **argv) {
         int result = terminal ? tui_run(context, &error) : -2;
         if (!terminal) snprintf(error.message, sizeof(error.message), "The TUI requires an interactive terminal.");
         if (result != -2 || interface_mode == 1) {
+            if (result == TUI_UPDATE) {
+                if (client_close(context, &error)) {
+                    fprintf(stderr, "%s\n", error.message);
+                    return EXIT_FAILURE;
+                }
+                return update_review(&config, "return", interface_mode, standalone);
+            }
             if (result != 0) fprintf(stderr, "%s\n", error.message);
             // Start at column zero after Blitz restores the saved cursor.
             puts(client_is_remote(context) ? "\nDetached. Downloads continue in the background." : "\nFinishing current requests and saving checkpoints...");
@@ -366,7 +397,7 @@ static int run(int argc, char **argv) {
             break;
         }
         printf("\nActive: %zu/3 | Queue: %s\n", history.active, history.queue_running ? "running" : "stopped");
-        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\n9. Restart service\nb. Browser integration\nc. Clear completed entries (keep files)\nx. Cancel download by ID (keep checkpoints)");
+        puts("1. New download\n2. History/queue\n3. Retry/resume by ID\n4. Start queue\n5. Exit\n6. Settings\n7. Enable on-complete action for this queue run\n8. Disable on-complete action\n9. Restart service\nb. Browser integration\nc. Clear completed entries (keep files)\nu. Check for updates\nx. Cancel download by ID (keep checkpoints)");
         char *choice = NULL;
         int read = read_line("Choice: ", &choice);
         if (read <= 0) {
@@ -448,11 +479,16 @@ static int run(int argc, char **argv) {
                 }
                 free(text);
             }
+        } else if (!strcmp(choice, "u")) {
+            if (!interactive) puts("Open a terminal to review updates.");
+            else if (!update_supported()) puts("Install the full Blitz release to enable updates.");
+            else if (standalone && history.active) puts("Pause standalone downloads before opening updates.");
+            else { update_mode = "return"; read = 0; }
         } else if (strcmp(choice, "c") == 0) {
             size_t cleared = 0;
             if (client_clear_completed(context, &cleared, &error) != 0) fprintf(stderr, "%s\n", error.message);
             else printf("Cleared %zu completed entries. Files kept. On-complete action disabled.\n", cleared);
-        } else puts("Choose a menu number from 1 to 9, b for browser integration, c to clear completed, or x to cancel a download.");
+        } else puts("Choose a menu number from 1 to 9, b for browser integration, c to clear completed, u for updates, or x to cancel a download.");
         free(choice);
         downloader_snapshot_clear(&history);
         if (read <= 0) { if (read < 0) exit_status = EXIT_FAILURE; break; }
@@ -462,6 +498,7 @@ static int run(int argc, char **argv) {
         fprintf(stderr, "%s\n", error.message);
         exit_status = EXIT_FAILURE;
     }
+    if (update_mode && !exit_status) return update_review(&config, update_mode, interface_mode, standalone);
     return exit_status;
 }
 

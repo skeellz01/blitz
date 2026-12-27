@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "tui.h"
+#include "update.h"
 #include "tui_model.h"
 #include "file.h"
 #include "browser.h"
@@ -53,7 +54,7 @@ typedef struct {
     uint64_t selected, frame, notice_until;
     tui_filter_t filter;
     dialog_t dialog;
-    int focus, detail_scroll, rows, cols, list_width, list_height, quitting, small_quit;
+    int focus, detail_scroll, rows, cols, list_width, list_height, quitting, small_quit, review_update;
     int modal_y, modal_x, modal_h, modal_w, ascii;
     settings_t settings;
     browser_setup_t browser_setup;
@@ -672,7 +673,7 @@ static void draw_modal(ui_t *u) {
         const char *lines[] = {
             "NAVIGATE", "Up / Down or j / k    Select download", "Tab / Shift-Tab        Change filter", "Enter                  Open / close details",
             "ACTIONS", "Space  Pause / resume    x  Cancel    r  Retry / resume", "n  Add URL    s  Start queue    ,  Settings", "a  Enable on-complete action    F8 Disable (everywhere)",
-            "c  Clear completed   b  Browser setup   q  Quit   Esc Close", "Mouse: click filters, downloads and buttons; wheel scrolls.",
+            "c Clear completed   b Browser   u Update   q Quit   Esc Close", "Mouse: click filters, downloads and buttons; wheel scrolls.",
             "FORMS", "Tab selects fields/buttons. Enter activates. Esc discards.",
             "In the URL field, Enter queues; Ctrl-S adds and starts.", "Global shortcuts stay out of your typed URLs and paths."};
         for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
@@ -757,15 +758,18 @@ static int draw(ui_t *u) {
         draw_details(u, u->screen, 10, dx, dw, u->list_height, 0);
         text(u, u->screen, u->rows - 5, dx + 2, dw - 4, MUTED, PANEL, "Enter to inspect full details");
     }
+    const char *tag = update_available(client_data_directory(u->context));
+    char available[96];
+    snprintf(available, sizeof(available), "Blitz %s available. Press u to review the update.", tag);
     const char *notice = actions_monotonic_ms() < u->notice_until ? u->notice :
-        u->snapshot.queue_running ? "Manual queue is running. New downloads join this run." :
+        *tag ? available : u->snapshot.queue_running ? "Manual queue is running. New downloads join this run." :
         u->snapshot.active ? "Downloads are running. The manual queue is stopped." : "Ready when you are. Add a URL, then start the manual queue.";
     text(u, u->screen, u->rows - 3, 3, u->cols - 6, actions_monotonic_ms() < u->notice_until ? u->notice_color : MUTED, BG, notice);
     db_record_t *current = selected(u);
     const downloader_progress_t *current_progress = current ? progress(u, current->id) : NULL;
     const char *pause_shortcut = current && (current->status == DB_PAUSED || (current_progress && current_progress->pause_requested)) ? "Space Resume" : "Space Pause";
-    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "x Cancel", "c Clear", u->cols < 110 ? ", Set" : ", Settings", "b Browser", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "? Help", "q Quit"};
-    const uint32_t keys[] = {'n','s',' ','x','c',',','b','a',NCKEY_F08,'?','q'};
+    const char *shortcuts[] = {"n Add", "s Start", pause_shortcut, "x Cancel", "c Clear", u->cols < 110 ? ", Set" : ", Settings", "b Browser", u->cols < 110 ? "a Enable" : "a Enable action", u->cols < 110 ? "F8 Disable" : "F8 Disable action", "u Update", "? Help", "q Quit"};
+    const uint32_t keys[] = {'n','s',' ','x','c',',','b','a',NCKEY_F08,'u','?','q'};
     x = 3;
     int shortcut_row = u->rows - 2;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -997,6 +1001,12 @@ static int handle_input(ui_t *u, ncinput *in) {
     }
     else if (key == ',') return open_dialog(u, D_SETTINGS);
     else if (key == 'b') return open_dialog(u, D_BROWSER);
+    else if (key == 'u') {
+        if (!update_supported()) notify_ui(u, "Install the full Blitz release to enable updates.", AMBER);
+        else if (!client_is_remote(u->context) && u->snapshot.active)
+            notify_ui(u, "Pause standalone downloads before opening updates.", AMBER);
+        else { u->review_update = 1; u->quitting = 1; }
+    }
     else if (key == '?') return open_dialog(u, D_HELP);
     else if (key == 'a') return open_dialog(u, D_ENABLE_ACTION);
     else if (key == 'q' || key == 3 || (ncinput_ctrl_p(in) && key == 'c')) {
@@ -1136,7 +1146,7 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
             snprintf(error->message, sizeof(error->message), "Unable to allocate terminal interface resources."); result = -1; break;
         }
     }
-    if (result == 0) {
+    if (result == 0 && !u.review_update) {
         close_dialog(&u);
         ncplane_erase(u.screen);
         text(&u, u.screen, u.rows / 2, 3, u.cols - 6, CYAN, BG, client_is_remote(u.context) ? "Detaching. Downloads continue in the background..." : "Saving your place. Finishing requests and checkpointing...");
@@ -1148,5 +1158,6 @@ int tui_run(blitz_client_t *context, downloader_error_t *error) {
     if (notcurses_stop(u.nc) && result == 0) {
         snprintf(error->message, sizeof(error->message), "Unable to restore terminal state."); result = -1;
     }
+    if (!result && u.review_update) return TUI_UPDATE;
     return result;
 }

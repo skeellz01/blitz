@@ -19,6 +19,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Verify update consent, signed upgrades and rollback
+        working-directory: updater
+        run: go test -v -count=1 -skip '^TestPackagedRelease$' ./...
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -30,12 +37,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev libssl-dev
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLITZ_TUI=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON
       - if: runner.os == 'macOS'
         run: |
           test "$(uname -m)" = arm64
           brew list openssl@3 >/dev/null || brew install openssl@3
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLITZ_TUI=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -43,7 +50,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           vcpkg install curl:x64-windows openssl:x64-windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake -S . -B build -A x64 -DBLITZ_TUI=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake -S . -B build -A x64 -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - run: cmake --build build --config Release --parallel
       - run: cmake --install build --config Release --prefix stage
       - if: runner.os == 'Windows'

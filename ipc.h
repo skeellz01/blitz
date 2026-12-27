@@ -20,6 +20,9 @@ char *ipc_executable(void);
 int ipc_same_directory(const char *first, const char *second);
 int ipc_main(int (*run)(int, char **), int argc, char **argv);
 int ipc_redirect_log(const downloader_config_t *config, downloader_error_t *error);
+// Background mode detaches with no inherited terminal. Foreground mode
+// hands off to the helper. Windows opens a console for interactive review.
+int ipc_launch(const char *const *args, int background, downloader_error_t *error);
 int ipc_spawn_service(const char *executable, const downloader_config_t *config, downloader_error_t *error);
 ipc_handle_t ipc_connect(const char *directory, downloader_error_t *error);
 int ipc_listen(const char *directory, ipc_listener_t **listener, downloader_error_t *error);

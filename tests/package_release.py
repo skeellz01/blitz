@@ -24,11 +24,19 @@ def main():
     if not match:
         raise RuntimeError(f"Unexpected version output: {version!r}")
     name = f"blitz-{match[1]}-{platform}"
+    if not (stage / "bin" / f"blitz-updater-{match[1]}{suffix}").is_file():
+        raise RuntimeError("Release missing the versioned updater")
+    (stage / ".blitz-package").write_bytes(f"v{match[1]}\n".encode("ascii"))
     with tempfile.TemporaryDirectory() as packaging:
         shutil.copytree(stage, Path(packaging) / name)
         archive = shutil.make_archive(
             str(dist / name), "zip" if windows else "gztar", packaging, name
         )
+
+    # Exercise the actual update decoder and staged version probe on this OS.
+    subprocess.run(["go", "test", "-run", "^TestPackagedRelease$", "-count=1", "."],
+                   cwd="updater", check=True, timeout=180,
+                   env=dict(os.environ, BLITZ_TEST_ARCHIVE=archive, BLITZ_TEST_TAG=f"v{match[1]}"))
 
     # Use a short path for Unix-domain sockets and isolate the registration state.
     with tempfile.TemporaryDirectory(prefix="bz-", dir="/tmp" if not windows else None) as tmp:

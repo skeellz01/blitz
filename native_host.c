@@ -1,6 +1,7 @@
 // Chromium owns this short-lived adapter; the background service owns downloads.
 // Only browser handoff and scoped queue operations cross this boundary, never terminal power controls.
 #include "service.h"
+#include "update.h"
 #include "file.h"
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +85,7 @@ static int run(int argc, char **argv) {
     int configured = cJSON_IsNumber(config_version) && config_version->valuedouble == BRIDGE_VERSION &&
                      authorized && exe && file_is_absolute(exe) && data && file_is_absolute(data) &&
                      (!cfg.downloads_directory || file_is_absolute(cfg.downloads_directory));
-    int status = 0;
+    int status = 0, checked_updates = 0;
     for (;;) {
         uint32_t length = 0;
         size_t read = fread(&length, 1, sizeof(length), stdin);
@@ -123,6 +124,14 @@ static int run(int argc, char **argv) {
             char *dir = blitz_service_connect(&cfg, exe, 1, &e);
             if (dir) {
                 reply = blitz_rpc(dir, request, &e);
+                if (reply && !strcmp(op, "browser_queue")) {
+                    if (!checked_updates) {
+                        update_check(dir);
+                        checked_updates = 1;
+                    }
+                    const char *tag = update_available(dir);
+                    if (*tag) cJSON_AddStringToObject(reply, "desktopUpdate", tag);
+                }
                 free(dir);
             }
             if (!reply)

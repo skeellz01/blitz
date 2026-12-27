@@ -143,6 +143,7 @@ function disconnect(message) {
   clearTimeout(timer); clearTimeout(deadline);
   port?.disconnect(); port = inFlight = pending = snapshot = confirming = null;
   rows.clear(); history.clear(); $("jobs").replaceChildren();
+  $("update").hidden = true;
   $("connection").className = "";
   $("connection").textContent = "Reconnecting…";
   $("running").textContent = $("speed").textContent = "—";
@@ -195,6 +196,9 @@ function receive(reply) {
   for (const key of history.keys())
     if (!reply.samples.some(s => s.id+"/"+s.attempt === key)) history.delete(key);
   for (const s of reply.samples) s.rate = speed(s);
+  $("update").hidden = !reply.desktopUpdate;
+  if (reply.desktopUpdate) $("update").textContent =
+    `Blitz ${reply.desktopUpdate} available. Press u in the desktop app to review.`;
   snapshot = reply; render();
   timer = setTimeout(refresh,1000);
 }

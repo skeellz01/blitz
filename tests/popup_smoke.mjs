@@ -39,7 +39,7 @@ try {
                 id:j.id,attempt:"1",ms,received:ms*(j.id==="1"?19000:7000),
                 live:j.id==="1"?671088640:104857600,phase:"Downloading"
               }));
-              setTimeout(() => receive({ok:true,jobs,samples,count:"3"}),20);
+              setTimeout(() => receive({ok:true,jobs,samples,count:"3",desktopUpdate:"v1.2.1"}),20);
             }
           };
         }
@@ -50,6 +50,7 @@ try {
   await page.goto("https://popup.test/popup.html");
   assert.equal(await page.locator(".logo").evaluate(img => img.naturalWidth),64);
   await page.getByText("24.8 MB/s").waitFor();
+  await page.getByText("Blitz v1.2.1 available.", {exact:false}).waitFor();
   await page.locator("body").screenshot({path:"build/blitz-active-preview.png"});
   const row = page.locator("#jobs li").first();
   await row.getByTitle("Pause").click();

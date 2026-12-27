@@ -14,6 +14,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -33,14 +37,14 @@ jobs:
         run: vcpkg install curl:x64-windows openssl:x64-windows
       - name: Configure Linux
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON -DCMAKE_BUILD_TYPE=Debug
       - name: Configure macOS
         if: runner.os == 'macOS'
-        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DCMAKE_BUILD_TYPE=Debug -DCURL_ROOT="$(brew --prefix curl)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+        run: cmake -S . -B build -G Ninja -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON -DCMAKE_BUILD_TYPE=Debug -DCURL_ROOT="$(brew --prefix curl)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
       - name: Configure Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake -S . -B build -A x64 -DBLITZ_TUI=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+        run: cmake -S . -B build -A x64 -DBLITZ_TUI=ON -DBLITZ_UPDATER=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - run: cmake --build build --config Debug --parallel
       - name: Test Unix
         if: runner.os != 'Windows'
