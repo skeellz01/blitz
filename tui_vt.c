@@ -24,7 +24,8 @@ struct notcurses {
 #ifdef _WIN32
     HANDLE input, output;
     DWORD in_mode, out_mode;
-    UINT codepage;
+    char output_bytes[4096];
+    int used;
     WCHAR surrogate;
     int pressed[256];
 #else
@@ -161,16 +162,61 @@ void notcurses_cursor_enable(struct notcurses *t, int y, int x) {
 }
 void notcurses_cursor_disable(struct notcurses *t) { t->cy = -1; }
 
+// On Windows the narrow CRT can reinterpret UTF-8 through the user's ANSI
+// locale, even with CP_UTF8 selected. Write complete glyphs and VT sequences
+// together through the Unicode console API, without changing the code page.
+static int flush_output(struct notcurses *t) {
+#ifdef _WIN32
+    if (!t->used)
+        return 0;
+    WCHAR wide[sizeof(t->output_bytes)];
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, t->output_bytes, t->used,
+                                    wide, (int)(sizeof(wide) / sizeof(*wide)));
+    t->used = 0;
+    if (!count)
+        return -1;
+    for (DWORD offset = 0; offset < (DWORD)count;) {
+        DWORD written;
+        if (!WriteConsoleW(t->output, wide + offset, (DWORD)count - offset, &written, NULL) || !written)
+            return -1;
+        offset += written;
+    }
+    return 0;
+#else
+    (void)t;
+    return fflush(stdout);
+#endif
+}
+
+static int emit(struct notcurses *t, const char *text) {
+#ifdef _WIN32
+    size_t length = strlen(text);
+    if (length > sizeof(t->output_bytes))
+        return -1;
+    if (t->used + length > sizeof(t->output_bytes) && flush_output(t))
+        return -1;
+    memcpy(t->output_bytes + t->used, text, length);
+    t->used += (int)length;
+    return 0;
+#else
+    (void)t;
+    return fputs(text, stdout) == EOF ? -1 : 0;
+#endif
+}
+
 // Redraw only changed rows and hide the caret while painting.
 int notcurses_render(struct notcurses *t) {
     int w = t->screen.cols, painting = 0;
+    char sequence[80];
     for (int y = 0; y < t->screen.rows; y++) {
         cell_t *row = t->frame + y * w, *old = t->previous + y * w;
         if (!t->dirty && !memcmp(row, old, w * sizeof(*row)))
             continue;
-        if (!painting++)
-            fputs("\033[?25l", stdout);
-        printf("\033[%d;1H", y + 1);
+        if (!painting++ && emit(t, "\033[?25l"))
+            return -1;
+        snprintf(sequence, sizeof(sequence), "\033[%d;1H", y + 1);
+        if (emit(t, sequence))
+            return -1;
         uint64_t color = UINT64_MAX;
         for (int x = 0; x < w; x++) {
             if (!row[x].glyph[0])
@@ -178,23 +224,26 @@ int notcurses_render(struct notcurses *t) {
             if (row[x].color != color) {
                 color = row[x].color;
                 unsigned f = (unsigned)(color >> 32), b = (unsigned)color;
-                printf("\033[38;2;%u;%u;%u;48;2;%u;%u;%um", f >> 16, (f >> 8) & 255, f & 255, b >> 16,
-                       (b >> 8) & 255, b & 255);
+                snprintf(sequence, sizeof(sequence), "\033[38;2;%u;%u;%u;48;2;%u;%u;%um",
+                         f >> 16, (f >> 8) & 255, f & 255, b >> 16, (b >> 8) & 255, b & 255);
+                if (emit(t, sequence))
+                    return -1;
             }
-            fputs(row[x].glyph, stdout);
+            if (emit(t, row[x].glyph))
+                return -1;
         }
         memcpy(old, row, w * sizeof(*row));
     }
     if (painting || t->cy != t->last_y || t->cx != t->last_x) {
         if (t->cy >= 0)
-            printf("\033[%d;%dH\033[?25h", t->cy + 1, t->cx + 1);
-        else
-            fputs("\033[?25l", stdout);
+            snprintf(sequence, sizeof(sequence), "\033[%d;%dH\033[?25h", t->cy + 1, t->cx + 1);
+        if (emit(t, t->cy >= 0 ? sequence : "\033[?25l"))
+            return -1;
         t->last_x = t->cx;
         t->last_y = t->cy;
     }
     t->dirty = 0;
-    return fflush(stdout);
+    return flush_output(t);
 }
 
 static int resize(struct notcurses *t) {
@@ -229,8 +278,6 @@ static int restore(struct notcurses *t) {
     int ok = SetConsoleMode(t->input, t->in_mode);
     if (!SetConsoleMode(t->output, t->out_mode))
         ok = 0;
-    if (!SetConsoleOutputCP(t->codepage))
-        ok = 0;
     return ok ? 0 : -1;
 #else
     return tcsetattr(STDIN_FILENO, TCSANOW, &t->saved);
@@ -238,9 +285,10 @@ static int restore(struct notcurses *t) {
 }
 
 int notcurses_stop(struct notcurses *t) {
-    fputs("\033[0m\033[?1006l\033[?1000l\033[?7h\033[?25h\033[?1049l", stdout);
-    fflush(stdout);
+    int failed = emit(t, "\033[0m\033[?1006l\033[?1000l\033[?7h\033[?25h\033[?1049l") || flush_output(t);
     int result = restore(t);
+    if (failed)
+        result = -1;
     free(t->frame);
     free(t);
     return result;
@@ -253,13 +301,11 @@ struct notcurses *vt_open(void) {
 #ifdef _WIN32
     t->input = GetStdHandle(STD_INPUT_HANDLE);
     t->output = GetStdHandle(STD_OUTPUT_HANDLE);
-    t->codepage = GetConsoleOutputCP();
     if (!GetConsoleMode(t->input, &t->in_mode) || !GetConsoleMode(t->output, &t->out_mode))
         goto fail;
     if (!SetConsoleMode(t->output,
                         t->out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) ||
-        !SetConsoleMode(t->input, ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS) ||
-        !SetConsoleOutputCP(CP_UTF8)) {
+        !SetConsoleMode(t->input, ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS)) {
         restore(t);
         goto fail;
     }
@@ -278,8 +324,7 @@ struct notcurses *vt_open(void) {
         restore(t);
         goto fail;
     }
-    fputs("\033[?1049h\033[?25l\033[?7l\033[?1000h\033[?1006h", stdout);
-    if (fflush(stdout)) {
+    if (emit(t, "\033[?1049h\033[?25l\033[?7l\033[?1000h\033[?1006h") || flush_output(t)) {
         notcurses_stop(t);
         return NULL;
     }

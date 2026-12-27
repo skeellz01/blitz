@@ -6,6 +6,13 @@ import sys
 import time
 
 
+def check_layout(output):
+    # ASCII labels alone also pass when the console double-encodes UTF-8.
+    for glyph in ("B L I T Z", "↯", "╭", "─", "╮", "│", "╰", "╯"):
+        if glyph not in output:
+            raise RuntimeError(f"Missing dashboard glyph {glyph!r} in {ascii(output[-1500:])}")
+
+
 def interactive(args):
     if os.name == "nt":
         from winpty import PtyProcess
@@ -14,10 +21,12 @@ def interactive(args):
         terminal = PtyProcess.spawn(args, dimensions=(35, 120))
         try:
             output = ""
-            while "B L I T Z" not in output:
+            while "q Quit" not in output:
                 output += terminal.read(4096)
                 if "Choice:" in output:
                     raise RuntimeError("Packaged executable defaulted to the console")
+            check_layout(output)
+            print("Windows packaged dashboard verified: lightning, four corners, horizontal and vertical lines.", flush=True)
             terminal.write("q")
             deadline = time.monotonic() + 10
             while terminal.isalive() and time.monotonic() < deadline:
@@ -39,10 +48,11 @@ def interactive(args):
                                   env=dict(os.environ, TERM="xterm-256color")) as child:
                 try:
                     output = b""
-                    while b"B L I T Z" not in output:
+                    while b"q Quit" not in output:
                         output += os.read(master, 65536)
                         if b"Choice:" in output:
                             raise RuntimeError("Packaged executable defaulted to the console")
+                    check_layout(output.decode("utf-8", errors="replace"))
                     os.write(master, b"q")
                     while b"\x1b[?1049l" not in output:
                         output += os.read(master, 65536)
